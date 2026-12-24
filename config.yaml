@@ -1,6 +1,6 @@
 # Where's My Tokens - Configuration
 # Model pricing in USD per million tokens (API-equivalent pricing)
-# Source: https://docs.anthropic.com/en/docs/about-claude/models#model-comparison-table
+# Source: https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-12-24)
 # These are NOT what you pay on a Claude Code subscription —
 # they represent the equivalent API cost for understanding relative token consumption.
 #
@@ -15,10 +15,14 @@ pricing:
   # Mixing the two is deliberate: each entry uses the rate its sessions
   # actually pay. Change these to the 5m rates if your sessions are short.
   #
-  # Fable 5.1 is the odd one out: its cache READS are 0.025x base input
-  # ($0.25/MTok) rather than the standard 0.1x. That makes its cache reads
-  # HALF the price of Opus 5's despite its input being twice as expensive.
-  # Fable 5 does NOT share this and sits at the standard 0.1x ($1/MTok).
+  # Cache READS are not a fixed share of the input price. The standard is 0.1x,
+  # but Fable 5.1 and 5.2 charge 0.025x, and Opus and Sonnet 5.5 and 5.6 charge
+  # 0.05x. Fable 5 does NOT share this and sits at the standard 0.1x ($1/MTok).
+  claude-fable-5-2:
+    input: 8.0
+    output: 40.0
+    cache_creation: 16.0    # 2x input (1h TTL)
+    cache_read: 0.20        # 0.025x input
   claude-fable-5-1:
     input: 10.0
     output: 50.0
@@ -29,6 +33,16 @@ pricing:
     output: 50.0
     cache_creation: 20.0
     cache_read: 1.00        # 0.1x input
+  claude-opus-5-6:
+    input: 4.0
+    output: 20.0
+    cache_creation: 8.0     # 2x input (1h TTL)
+    cache_read: 0.20        # 0.05x input
+  claude-opus-5-5:
+    input: 4.0
+    output: 20.0
+    cache_creation: 8.0
+    cache_read: 0.20
   claude-opus-5:
     input: 5.0
     output: 25.0
@@ -39,11 +53,40 @@ pricing:
     output: 25.0
     cache_creation: 10.0
     cache_read: 0.50
+  claude-opus-4-7:
+    input: 5.0
+    output: 25.0
+    cache_creation: 10.0
+    cache_read: 0.50
+  claude-sonnet-5-6:
+    input: 2.0
+    output: 10.0
+    cache_creation: 4.0     # 2x input (1h TTL)
+    cache_read: 0.10        # 0.05x input
+  claude-sonnet-5-5:
+    input: 2.0
+    output: 10.0
+    cache_creation: 4.0
+    cache_read: 0.10
   claude-sonnet-5:
     input: 2.0
     output: 10.0
     cache_creation: 4.0
     cache_read: 0.20
+  # Haiku 5.5 is priced by prompt length. A request whose prompt (input, cache
+  # writes and cache reads together) is over the threshold pays the long_prompt
+  # prices for all of its tokens.
+  claude-haiku-5-5:
+    input: 0.10
+    output: 0.50
+    cache_creation: 0.20    # 2x input (1h TTL)
+    cache_read: 0.01        # 0.1x input
+    long_prompt:
+      over_tokens: 100000
+      input: 0.50
+      output: 2.50
+      cache_creation: 1.00
+      cache_read: 0.05
 
   # Opus 4.6 / 4.5 — $5 input, $25 output
   claude-opus-4-6:
@@ -88,7 +131,8 @@ pricing:
     cache_creation: 1.25
     cache_read: 0.10
 
-  # Fallback pricing for unknown models (uses Sonnet pricing as default)
+  # Fallback for models with no entry above (Sonnet 4.6 prices). The tool names
+  # any model that needs it in a warning, because its cost is only a guess.
   _default:
     input: 3.0
     output: 15.0

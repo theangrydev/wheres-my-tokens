@@ -49,7 +49,7 @@ def run(ctx):
 
     # Per-model breakdown
     print(subsection_header("By Model"))
-    model_stats = defaultdict(lambda: {"input": 0, "output": 0, "cache_create": 0, "cache_read": 0, "turns": 0})
+    model_stats = defaultdict(lambda: {"input": 0, "output": 0, "cache_create": 0, "cache_read": 0, "turns": 0, "cost": 0.0})
     for t in turns:
         m = model_stats[t.model]
         m["input"] += t.input_tokens
@@ -57,19 +57,20 @@ def run(ctx):
         m["cache_create"] += t.cache_creation_input_tokens
         m["cache_read"] += t.cache_read_input_tokens
         m["turns"] += 1
+        m["cost"] += estimate_cost(config, t.model, t.input_tokens, t.output_tokens,
+                                   t.cache_creation_input_tokens, t.cache_read_input_tokens)
 
     model_rows = []
     for model in sorted(model_stats, key=lambda m: -(model_stats[m]["input"] + model_stats[m]["output"] + model_stats[m]["cache_create"] + model_stats[m]["cache_read"])):
         s = model_stats[model]
         total = s["input"] + s["output"] + s["cache_create"] + s["cache_read"]
-        cost = estimate_cost(config, model, s["input"], s["output"], s["cache_create"], s["cache_read"])
         model_rows.append([
             model[:30],
             format_number(s["turns"]),
             format_tokens(total),
             format_tokens(s["cache_read"]),
             format_tokens(s["output"]),
-            format_cost(cost),
+            format_cost(s["cost"]),
         ])
     print(table(["Model", "Turns", "Total", "Cache Read", "Output", "Est. Cost"], model_rows, "lrrrrr"))
 
