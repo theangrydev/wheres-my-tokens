@@ -7,7 +7,7 @@ from pathlib import Path
 
 from . import __version__
 from .cache import load_with_cache
-from .config import discover_profiles, load_config
+from .config import discover_profiles, guessed_pricing, load_config
 from .models import Turn, Session
 
 
@@ -197,6 +197,11 @@ def main(argv=None):
         sys.exit(1)
 
     print(f"  Analyzing {len(turns)} turns...\n", file=sys.stderr)
+
+    # A missing price is otherwise invisible, as the reports still print a cost
+    for model, entry in guessed_pricing(config, (t.model for t in turns)).items():
+        print(f"  Warning: no prices for {model}, so its costs are a guess "
+              f"(using {entry}). Add it to config.yaml.", file=sys.stderr)
 
     # Build sessions
     sessions = build_sessions(turns, config)

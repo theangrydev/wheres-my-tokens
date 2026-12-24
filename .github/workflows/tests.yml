@@ -1,0 +1,29 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install .
+      - run: python -m unittest discover tests
+      # Runs outside the checkout, so that it uses the installed copy
+      - name: Check that the installed package finds its price list
+        working-directory: ${{ runner.temp }}
+        run: |
+          wheres-my-tokens --version
+          python -c "from wheres_my_tokens.config import DEFAULT_CONFIG_PATH as p; assert p.exists(), p"
