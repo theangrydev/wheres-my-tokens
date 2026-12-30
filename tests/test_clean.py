@@ -72,6 +72,22 @@ class CleanTest(unittest.TestCase):
     def test_nothing_to_clean(self):
         self.assertIn("Nothing to clean", self.clean())
 
+    def test_folders_without_a_chart_go_too(self):
+        # analyze leaves them when there are too few limits to draw anything
+        for name in ("5h", "1w"):
+            (self.out / name).mkdir(parents=True)
+        self.clean()
+        self.assertFalse(self.out.exists())
+
+    def test_a_tilde_is_the_home_folder(self):
+        self.make("daily_usage.png")
+        settings = self.root / "mine.yaml"
+        settings.write_text("output_dir: ~/output\n")
+        with mock.patch.dict(os.environ, {"HOME": str(self.root), "USERPROFILE": str(self.root)}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            main(["--config", str(settings), "clean"])
+        self.assertFalse(self.out.exists())
+
     def test_a_folder_with_no_charts_is_left_alone(self):
         self.make("thesis.docx")
         self.assertIn("Nothing to clean", self.clean())

@@ -60,6 +60,12 @@ class Turn:
     version: str = ""
     cwd: str = ""
 
+    # Its place in the conversation: the request that this started with, and how
+    # many came before. A fork copies the history, so both are the same in it,
+    # and its new turns are not taken for the start of a conversation.
+    conversation: str = ""
+    position: int = 0
+
     @property
     def day(self) -> date:
         """The day it happened, in the computer's own time zone."""

@@ -51,6 +51,18 @@ class CacheTest(unittest.TestCase):
         write(self.b, line("b1"), line("b2"))
         self.assertEqual(self.load(self.one), (["a1", "b1", "b2"], ["b.jsonl"]))
 
+    def test_a_file_of_the_same_size_or_time_is_a_changed_file(self):
+        self.load(self.one)
+        old = self.b.stat()
+        write(self.b, line("b9"))  # The same size
+        self.assertEqual(self.load(self.one)[0], ["a1", "b9"])
+        write(self.b, line("b9"), line("b10"))
+        os.utime(self.b, ns=(old.st_atime_ns, old.st_mtime_ns))
+        self.load(self.one)
+        write(self.b, line("b9"))
+        os.utime(self.b, ns=(old.st_atime_ns, old.st_mtime_ns))
+        self.assertEqual(self.load(self.one)[0], ["a1", "b9"])
+
     def test_a_file_that_got_older_is_a_changed_file(self):
         # Restored from a backup, for example
         self.load(self.one)
@@ -67,6 +79,13 @@ class CacheTest(unittest.TestCase):
         self.load(self.one)
         self.load(self.two)
         self.assertEqual(self.load(self.one, self.two), (["a1", "b1", "c1"], []))
+
+    def test_a_cached_turn_has_the_name_of_the_profile_that_asks(self):
+        renamed = type(self.one)(path=self.one.path, name="~/one/.claude")
+        self.load(self.one)
+        with contextlib.redirect_stderr(io.StringIO()):
+            turns = cache.load_with_cache([renamed])
+        self.assertEqual({t.profile_name for t in turns}, {"~/one/.claude"})
 
     def test_a_deleted_file_is_forgotten(self):
         self.load(self.one)

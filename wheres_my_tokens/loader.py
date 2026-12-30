@@ -49,12 +49,15 @@ def unique_turns(turns: Iterable[Turn]) -> list[Turn]:
     Resuming or forking a session copies its history to a new file, and two
     profiles can share a projects folder, so one request can be in many files.
     It was paid for once. If the copies differ, the one with the most output is
-    the finished one.
+    the finished one, and one in a subagent's file is the copy.
     """
+    def rank(turn):
+        return turn.output_tokens, not turn.is_sidechain
+
     unique: dict[str, Turn] = {}
     for turn in turns:
         seen = unique.get(turn.request_id)
-        if seen is None or turn.output_tokens > seen.output_tokens:
+        if seen is None or rank(turn) > rank(seen):
             unique[turn.request_id] = turn
     return list(unique.values())
 
@@ -70,6 +73,9 @@ def extract_turns_from_file(filepath: Path, profile_name: str) -> list[Turn]:
 
     turns: dict[str, Turn] = {}
     seen_blocks: dict[str, set] = {}  # requestId -> the blocks counted so far
+    # The requests of the main conversation and of subagents, in order. Older
+    # versions of Claude Code wrote both to one file.
+    order: dict[bool, dict[str, int]] = {False: {}, True: {}}
     session_id = None
     first_cwd = None
     last_time = None
@@ -140,6 +146,10 @@ def extract_turns_from_file(filepath: Path, profile_name: str) -> list[Turn]:
             if not isinstance(cache_creation, dict):
                 cache_creation = {}
 
+            is_sidechain = bool(msg.get("isSidechain", False))
+            positions = order[is_sidechain]
+            position = positions.setdefault(request_id, len(positions))
+
             turns[request_id] = Turn(
                 request_id=request_id,
                 session_id=session_id or filepath.stem,  # The file is named after it
@@ -158,9 +168,11 @@ def extract_turns_from_file(filepath: Path, profile_name: str) -> list[Turn]:
                 tool_uses=tool_uses,
                 has_thinking=has_thinking,
                 thinking_text_len=thinking_len,
-                is_sidechain=bool(msg.get("isSidechain", False)),
+                is_sidechain=is_sidechain,
                 version=msg.get("version") or "",
                 cwd=msg.get("cwd") or first_cwd or "",
+                conversation=next(iter(positions)),
+                position=position,
             )
 
     return list(turns.values())

@@ -28,16 +28,17 @@ WRITING_TOOLS = EDITING_TOOLS | {"Write"}
 
 
 def _main_conversations(turns):
-    """The turns of each session in order, without those of its subagents.
+    """The turns of each conversation, without those of its subagents.
 
     A subagent has a conversation of its own, which starts small, so its turns
-    say nothing about how the main one grows.
+    say nothing about how the main one grows. A session and its forks are one
+    conversation, as the forks go on from where the history ends.
     """
-    sessions = defaultdict(list)
-    for t in sorted(turns, key=lambda t: t.timestamp):
+    conversations = defaultdict(list)
+    for t in turns:
         if not t.is_sidechain:
-            sessions[t.session_id].append(t)
-    return sessions
+            conversations[t.conversation].append(t)
+    return conversations.values()
 
 
 def run(ctx):
@@ -259,10 +260,11 @@ def _cost_per_turn_growth(turns, config):
 
     # Bucket turns by position in session
     buckets = defaultdict(list)
-    for s_turns in _main_conversations(turns).values():
-        if len(s_turns) < 20:
+    for conversation in _main_conversations(turns):
+        if max(t.position for t in conversation) < 19:
             continue
-        for i, t in enumerate(s_turns):
+        for t in conversation:
+            i = t.position
             cost = turn_cost(config, t)
             if i < 10:
                 buckets["turns 1-10"].append(cost)
@@ -281,19 +283,17 @@ def _cost_per_turn_growth(turns, config):
 
     rows = []
     bucket_order = ["turns 1-10", "turns 11-25", "turns 26-50", "turns 51-100", "turns 100+"]
-    first_avg = None
+    first = buckets.get("turns 1-10")  # A filter can leave them out
+    first_avg = sum(first) / len(first) if first else 0
     for bucket in bucket_order:
         if bucket in buckets:
             vals = buckets[bucket]
             avg = sum(vals) / len(vals)
-            if first_avg is None:
-                first_avg = avg
-            multiplier = avg / first_avg if first_avg > 0 else 0
             rows.append([
                 bucket,
                 format_number(len(vals)),
                 format_cost(avg),
-                f"{multiplier:.1f}x",
+                f"{avg / first_avg:.1f}x" if first_avg > 0 else "n/a",
             ])
     print(table(["Turn Position", "Samples", "Avg Cost/Turn", "vs First 10"], rows, "lrrr"))
     print()
@@ -356,9 +356,10 @@ def _what_to_change(turns, config):
     # 4. Long sessions cost more per turn
     excess = 0
     long_sessions = 0
-    for s_turns in _main_conversations(turns).values():
-        early, late = average(s_turns[:25]), s_turns[50:]
-        if average(late) > early * 1.3:
+    for conversation in _main_conversations(turns):
+        early = average([t for t in conversation if t.position < 25])
+        late = [t for t in conversation if t.position >= 50]
+        if early > 0 and average(late) > early * 1.3:
             excess += total(late) - early * len(late)
             long_sessions += 1
     recommendations.append((

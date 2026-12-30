@@ -68,9 +68,6 @@ def apply_filters(turns: list[Turn], args) -> list[Turn]:
     if hasattr(args, "model") and args.model:
         pat = args.model.lower()
         filtered = [t for t in filtered if pat in t.model.lower()]
-    if hasattr(args, "profile_filter") and args.profile_filter:
-        pat = args.profile_filter.lower()
-        filtered = [t for t in filtered if pat in t.profile_name.lower()]
     return filtered
 
 
@@ -88,6 +85,11 @@ def _positive(text: str) -> int:
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        # Windows can have an encoding without the characters of the bars. Print
+        # a question mark for those, and not an error in place of the report.
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     try:
         _main(argv)
     except ConfigError as e:
@@ -184,13 +186,21 @@ def _main(argv):
     config_path = Path(args.config) if args.config else None
     config = load_config(config_path)
     top_n = args.n or config["top_n"]
-    output_dir = Path(args.output_dir or config["output_dir"])
+    output_dir = Path(args.output_dir or config["output_dir"]).expanduser()
 
     # Discover profiles
     profiles = discover_profiles(args.profiles)
     if not profiles:
         print("No Claude Code profiles found. Check ~/.claude* directories.", file=sys.stderr)
         sys.exit(1)
+    if args.profile_filter:
+        # Before loading: a request that is in two profiles counts for the first
+        # one, which can be the one that the filter leaves out
+        names = [p.name for p in profiles]
+        profiles = [p for p in profiles if args.profile_filter.lower() in p.name.lower()]
+        if not profiles:
+            raise ConfigError(f"No profile has {args.profile_filter!r} in its name: "
+                              f"there are {', '.join(names)}")
 
     print(f"Found {len(profiles)} profile(s): {', '.join(p.label for p in profiles)}",
           file=sys.stderr)
@@ -283,18 +293,23 @@ def _run_clean(config_path=None, output_dir=None):
     from .cache import get_cache_path
 
     config = load_config(config_path)
-    out = Path(output_dir or config["output_dir"])
+    out = Path(output_dir or config["output_dir"]).expanduser()
 
     cleaned = []
 
     charts = [out / name for name in CHARTS if (out / name).is_file()]
+    # analyze makes these even when it has too few limits to draw a chart
+    folders = [folder for folder in sorted({(out / name).parent for name in CHARTS} - {out})
+               if folder.is_dir()]
     for chart in charts:
         chart.unlink()
     if charts:
         cleaned.append(f"{len(charts)} charts: {out}")
-        for folder in sorted({chart.parent for chart in charts} | {out}, reverse=True):
+    if charts or folders:
+        for folder in [*folders, out]:
             try:
                 folder.rmdir()
+                cleaned.append(f"folder: {folder}")
             except OSError:
                 pass  # Something else is in it, or it is the current folder
 

@@ -188,7 +188,7 @@ wheres-my-tokens --until 2026-12-31 limits          # up to that day, included
 wheres-my-tokens --project my-app limits            # specific project
 wheres-my-tokens --model opus limits                # specific model
 wheres-my-tokens --profile-filter claude-other all  # specific profile
-wheres-my-tokens -n 5 limits                        # the first 5 of each list
+wheres-my-tokens -n 5 limits                        # the top 5 projects and sessions
 ```
 
 Days are in your own time zone. `analyze` needs all your data, so it takes only `--profile-filter`.

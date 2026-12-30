@@ -11,6 +11,9 @@ others twice.
   put your changes in a file of your own and pass it with `--config my.yaml`.
 - **`--config` adds to the shipped settings.** Your file only needs what you want to change. An entry for a model that
   is already listed replaces that entry.
+- **A setting that doesn't exist, or a price that can't be right, is an error** that says where it is. Misspelt settings
+  were ignored.
+- **A `~` in `output_dir` is your home folder.** It used to make a folder with that name.
 - **`--config` with a missing file, and `--profile` with a missing folder, are errors.** Both were ignored.
 - **`--until` includes the day that it names**, and days are in your own time zone. They were UTC.
 - The cache is built again on the first run.
@@ -25,6 +28,7 @@ others twice.
 - After a run on every profile, a run with `--profile` gave the numbers of all of them.
 - `analyze` took any two limits within 5 minutes for one, even of two accounts. It also split one limit in two at
   midnight, or when some of its messages quoted a date and others didn't. It now uses the time zone in the message.
+- A retry just after a 5-hour reset could be taken for a weekly limit.
 - An error about another limit, such as the size of an image, was counted as a usage limit.
 - A request with no time was counted as today's.
 
@@ -32,7 +36,8 @@ others twice.
 
 - `limits` could promise a combined saving of more than 100%. It now gives the most that each change could save, or its
   share of the budget, and doesn't add them up.
-- Subagents' turns no longer count as later turns of the main conversation.
+- Subagents' turns no longer count as later turns of the main conversation, and a fork goes on from where its history
+  ends.
 - The bars were 5 characters long at most, not 40, and showed dollars as if they were tokens.
 - The charts and the daily trend left out days without usage. The model chart left out all but five models.
 - `summary` said that longer sessions use exponentially more tokens. Twice as long is up to four times as many.
@@ -44,14 +49,14 @@ others twice.
 - One broken line, or one character that isn't UTF-8, no longer costs the whole file.
 - Null token counts, usage that costs nothing, and an API key login no longer crash the reports.
 - Two profiles whose folders have the same name are kept apart.
+- On Windows, a report sent to a file no longer stops at a character that the file's encoding lacks, and the time zones
+  in limit messages are known.
 
 ### New
 
 - `limits` shows the tokens that each project wrote to the cache.
 - Only the files that changed are read again, so most runs are quicker.
 - `examples/make_sample.py` writes a made-up profile to try the reports on.
-- A mistake in your settings file is an error that says where it is.
-
 ## 0.1.0
 
 The first version.

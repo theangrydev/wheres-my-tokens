@@ -23,6 +23,8 @@ class CliTest(unittest.TestCase):
 
     def zone(self, name):
         """Run the rest of the test in a time zone."""
+        if not hasattr(time, "tzset"):
+            self.skipTest("Windows can't change the time zone of a running program")
         env = mock.patch.dict(os.environ, {"TZ": name})
         env.start()
         time.tzset()

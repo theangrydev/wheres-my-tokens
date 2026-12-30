@@ -42,6 +42,15 @@ class OneRequestOnManyLinesTest(LoaderTest):
                            line("r1", usage={"output_tokens": 500}))
         self.assertEqual((turn.input_tokens, turn.output_tokens), (10, 500))
 
+    def test_the_session_and_how_long_cache_writes_are_kept(self):
+        turn, = self.turns(line("r1", session="s2", usage={"cache_creation": {
+            "ephemeral_5m_input_tokens": 10, "ephemeral_1h_input_tokens": 20}}))
+        self.assertEqual(turn.session_id, "s2")
+        self.assertEqual((turn.ephemeral_5m_tokens, turn.ephemeral_1h_tokens), (10, 20))
+
+    def test_a_message_that_claude_code_wrote_itself_is_no_turn(self):
+        self.assertEqual(self.turns(line("r1", TEXT, model="<synthetic>")), [])
+
     def test_redacted_thinking_is_thinking(self):
         turn, = self.turns(line("r1", {"type": "redacted_thinking", "data": "x"}))
         self.assertTrue(turn.has_thinking)
@@ -136,6 +145,14 @@ class SameRequestInManyFilesTest(LoaderTest):
         write(p.path / "projects/-demo/b.jsonl", line("r1", usage={"output_tokens": 900}))
         turn, = load_all_turns([p], progress=False)
         self.assertEqual(turn.output_tokens, 900)
+
+    def test_a_copy_in_a_subagents_file_is_the_main_conversation(self):
+        p = profile(self.root)
+        write(p.path / "projects/-demo/s1.jsonl", line("r1"))
+        write(p.path / "projects/-demo/s1/subagents/agent.jsonl",
+              line("r1", isSidechain=True), line("r2", isSidechain=True))
+        self.assertEqual({t.request_id: t.is_sidechain for t in load_all_turns([p], progress=False)},
+                         {"r1": False, "r2": True})
 
     def test_requests_without_ids_in_two_files_are_both_kept(self):
         p = profile(self.root)

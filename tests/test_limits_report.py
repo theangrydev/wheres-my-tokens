@@ -68,6 +68,32 @@ class GrowthTest(LimitsReportTest):
         growth = self.section(self.report(*main, *side), "Cost Growth Over Session Length")
         self.assertEqual(self.row(growth, "turns 26-50")[1:3], ["5", "$1.00"])
 
+    def test_a_fork_goes_on_from_where_its_history_ends(self):
+        # The report must not depend on which of the two files is read first
+        def growth_and_advice(original, fork):
+            main = [line(f"r{i}", session="s", time=f"2026-12-20T10:{i:02}:00Z",
+                         usage=costs(0.02 * (i + 1))) for i in range(60)]
+            more = [line(f"f{i}", session="f", time=f"2026-12-20T11:{i:02}:00Z",
+                         usage=costs(0.02 * (i + 61))) for i in range(40)]
+            self.transcript(*main, name=original)
+            self.transcript(*(l | {"sessionId": "f"} for l in main), *more, name=fork)
+            out, _ = self.run_main("limits")
+            return self.section(out, "Cost Growth"), self.section(out, "What to Change")
+
+        growth, advice = growth_and_advice("a", "b")
+        self.assertEqual(self.row(growth, "turns 1-10")[1:3], ["10", "$0.11"])
+        self.assertEqual(self.row(growth, "turns 51-100")[1:3], ["50", "$1.51"])
+        self.assertEqual(growth_and_advice("b", "a"), (growth, advice))
+
+    def test_a_filter_that_leaves_out_the_start(self):
+        lines = [line(f"r{i}", time=f"2026-12-{20 + i // 30}T10:{i % 30:02}:00Z", usage=costs(1))
+                 for i in range(60)]
+        self.transcript(*lines)
+        out, _ = self.run_main("--since", "2026-12-21", "limits")
+        self.assertEqual(self.row(self.section(out, "Cost Growth"), "turns 26-50")[1:],
+                         ["20", "$1.00", "n/a"])
+        self.assertNotIn("Start fresh sessions", out)
+
     def test_no_long_session(self):
         growth = self.section(self.report(line("r1")), "Cost Growth Over Session Length")
         self.assertIn("No session with 20 turns or more", growth)
@@ -116,6 +142,21 @@ class AdviceTest(LimitsReportTest):
         lines = self.session(50, 0.01, session="s") + self.session(10, 0.05, start=50, session="s")
         # Ten turns that cost $0.05 and not $0.01 are $0.40 of $1.00
         self.assertIn("Start fresh sessions more often (up to 40% less)", self.advice(*lines))
+
+    def test_the_largest_comes_first(self):
+        lines = [line("r1", usage=costs(1), isSidechain=True)]
+        lines += [line(f"w{i}", tool("Write"), usage=costs(3)) for i in range(5)]
+        lines += [line(f"e{i}", tool("Edit"), usage=costs(1)) for i in range(5)]
+        lines[0]["message"]["usage"]["output_tokens"] *= 2
+        advice = self.advice(*lines)
+        self.assertLess(advice.index("1. Prefer Edit"), advice.index("2. Reduce subagent"))
+
+    def test_the_cost_of_thinking(self):
+        report = self.report(line("r1", THINKING, usage=costs(3)), line("r2", usage=costs(1)),
+                             line("r3", usage=costs(1)))
+        self.assertIn("Turns with thinking:    1 ($3.00 total, avg $3.00/turn)", report)
+        self.assertIn("Turns without thinking: 2 ($2.00 total, avg $1.00/turn)", report)
+        self.assertIn("costs 3.0x as much", report)
 
     def test_usage_without_any_cost(self):
         nothing = {"input_tokens": 0, "output_tokens": 0,

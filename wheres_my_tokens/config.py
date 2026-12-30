@@ -28,18 +28,23 @@ def load_config(config_path: Path | None = None) -> dict:
     config = _read_yaml(DEFAULT_CONFIG_PATH)
     if config_path:
         user = _read_yaml(config_path)
-        pricing = user.pop("pricing", None) or {}
+        _check_names(config_path, user, config)
+        # A setting with nothing after it is one that was left out
+        user = {key: value for key, value in user.items() if value is not None}
+        pricing = user.pop("pricing", {})
         _check_pricing(config_path, pricing)
+        if type(user.get("top_n", 1)) is not int or user.get("top_n", 1) < 1:
+            raise ConfigError(f"{config_path}: top_n is not a whole number above 0")
+        if not isinstance(user.get("output_dir", ""), str):
+            raise ConfigError(f"{config_path}: output_dir is not a folder's name: "
+                              f"put it in quotes")
+        config.update(user)
         # A dated and an undated name are the same model, so the user's wins
-        replaced = {_base_model(model) for model in pricing}
+        replaced = {_undated(model) for model in pricing}
         config["pricing"] = pricing | {
             model: prices for model, prices in config["pricing"].items()
-            if _base_model(model) not in replaced
+            if _undated(model) not in replaced
         }
-        config.update({key: value for key, value in user.items() if value is not None})
-        top_n = config["top_n"]
-        if not isinstance(top_n, int) or top_n < 1:
-            raise ConfigError(f"{config_path}: top_n is not a whole number above 0: {top_n}")
     return config
 
 
@@ -56,35 +61,60 @@ def _read_yaml(path: Path) -> dict:
     return settings
 
 
+def _check_names(where, given: Iterable, known: Iterable[str]) -> None:
+    """A name with a typing mistake would otherwise change nothing, in silence."""
+    for name in given:
+        if name not in known:
+            raise ConfigError(f"{where}: there is no setting {name!r}, only {', '.join(known)}")
+
+
 def _check_pricing(path: Path, pricing) -> None:
     if not isinstance(pricing, dict):
         raise ConfigError(f"{path}: pricing should list models, each with its prices")
     for model, entry in pricing.items():
-        _check_prices(f"{path}: pricing of {model}", entry, PRICES)
+        where = f"{path}: pricing of {model}"
+        if not isinstance(model, str):
+            raise ConfigError(f"{where}: the model's name needs quotes")
+        _check_prices(where, entry, ("long_prompt",))
         if entry.get("long_prompt"):
-            _check_prices(f"{path}: pricing of {model}, long_prompt",
-                          entry["long_prompt"], ("over_tokens", *PRICES))
+            _check_prices(f"{where}, long_prompt", entry["long_prompt"], ("over_tokens",))
+            _check_number(f"{where}, long_prompt", entry["long_prompt"], "over_tokens")
 
 
-def _check_prices(where: str, entry, names: Iterable[str]) -> None:
+def _check_prices(where: str, entry, extra: tuple[str, ...]) -> None:
     if not isinstance(entry, dict):
-        raise ConfigError(f"{where}: needs {', '.join(names)}")
+        raise ConfigError(f"{where}: needs {', '.join(PRICES)}")
     both = ("cache_creation_5m", "cache_creation_1h")
-    if any(name in entry for name in both) and "cache_creation" not in entry:
-        names = [name for name in names if name != "cache_creation"] + list(both)
-    for name in names:
-        if not isinstance(entry.get(name), (int, float)):
-            raise ConfigError(f"{where}: {name} is missing or is not a number")
+    _check_names(where, entry, (*PRICES, *both, *extra))
+    needed = set(PRICES) | (set(both) & set(entry))
+    if set(both) & set(entry) and "cache_creation" not in entry:
+        needed = needed - {"cache_creation"} | set(both)
+    for name in sorted(needed):
+        _check_number(where, entry, name)
+
+
+def _check_number(where: str, entry: dict, name: str) -> None:
+    value = entry.get(name)
+    if type(value) not in (int, float) or not 0 <= value < float("inf"):
+        raise ConfigError(f"{where}: {name} is missing or is not a number of 0 or more")
+
+
+@lru_cache(maxsize=None)
+def _undated(model: str) -> str:
+    """Drop the snapshot date: "claude-haiku-4-5-20251001" -> "claude-haiku-4-5"."""
+    return re.sub(r"-\d{8}(?=$|\[)", "", model)
 
 
 @lru_cache(maxsize=None)
 def _base_model(model: str) -> str:
-    """Drop the context suffix and snapshot date from a model ID.
+    """Drop the context suffix too: "claude-opus-4-6[1m]" -> "claude-opus-4-6"."""
+    return _undated(model.split("[")[0])
 
-    "claude-opus-4-6[1m]" -> "claude-opus-4-6"
-    "claude-haiku-4-5-20251001" -> "claude-haiku-4-5"
-    """
-    return re.sub(r"-\d{8}$", "", model.split("[")[0])
+
+@lru_cache(maxsize=None)
+def _family(model: str) -> str:
+    """Drop the last part of the version: "claude-opus-5-6" -> "claude-opus-5"."""
+    return _base_model(model).rpartition("-")[0]
 
 
 def find_pricing(config: dict, model: str) -> tuple[dict, str]:
@@ -97,14 +127,11 @@ def find_pricing(config: dict, model: str) -> tuple[dict, str]:
     pricing = config["pricing"]
     if model in pricing:
         return pricing[model], model
-    base = _base_model(model)
     listed = [key for key in pricing if not key.startswith("_")]
-    for key in listed:
-        if _base_model(key) == base:
-            return pricing[key], key
-    for key in listed:
-        if _base_model(key).split("-")[:-1] == base.split("-")[:-1]:
-            return pricing[key], key
+    for same in (_undated, _base_model, _family):
+        for key in listed:
+            if same(key) == same(model) != "":
+                return pricing[key], key
     return pricing["_default"], "_default"
 
 

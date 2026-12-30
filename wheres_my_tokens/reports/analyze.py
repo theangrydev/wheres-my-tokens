@@ -9,6 +9,7 @@ Data science approach to reverse-engineering Anthropic's limit formula:
 
 import json
 import re
+import sys
 from bisect import bisect_left, bisect_right
 from datetime import timedelta, timezone
 from functools import lru_cache
@@ -88,11 +89,16 @@ _QUOTED_LIMIT_RE = re.compile(
 def _time_zone(name):
     """The time zone with this name, or UTC if this computer doesn't know it.
 
-    Windows has no list of time zones of its own (the tzdata package has one).
+    Windows has no list of time zones of its own, so there the tzdata package,
+    which has one, is a dependency.
     """
+    if name.upper() == "UTC":
+        return timezone.utc
     try:
         return ZoneInfo(name)
     except (KeyError, ValueError, OSError):
+        print(f"  WARNING: unknown time zone {name!r} in a limit message, read as UTC.",
+              file=sys.stderr)
         return timezone.utc
 
 
@@ -124,9 +130,10 @@ def _reset_time(text, event_ts):
         except ValueError:
             return None
     else:
-        # A bare clock time is the next occurrence of that time.
+        # A bare clock time is the next occurrence of that time. A retry can
+        # still fail just after it, and is not about tomorrow's.
         reset = event_ts.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if reset < event_ts:
+        if reset < event_ts - timedelta(minutes=5):
             reset += timedelta(days=1)
 
     # Through UTC, so that a clock change in between is counted
@@ -310,27 +317,61 @@ def _find_rate_limit_events(profiles):
     return kept
 
 
+class _Usage:
+    """The turns of each budget group in order, to take windows of time from.
+
+    Indexed once: a scan of the whole turn list per event is O(events x turns),
+    which is ~4e9 comparisons on a real fleet archive and takes longer than the
+    rest of the report put together.
+    """
+
+    def __init__(self, sorted_turns, group_of=None):
+        group_of = group_of or {}
+        self.groups = {}
+        for t in sorted_turns:
+            self.groups.setdefault(group_of.get(t.profile_name, t.profile_name), []).append(t)
+        self._times = {g: [t.timestamp for t in turns] for g, turns in self.groups.items()}
+
+    def window(self, group, start, end):
+        """The group's turns from start to end, both included."""
+        times = self._times.get(group, [])
+        return self.groups.get(group, [])[bisect_left(times, start):bisect_right(times, end)]
+
+    def controls(self, group, limit_events, duration, stride):
+        """The windows of a group in which no limit was hit, as (end, turns).
+
+        A window that contains a limit event is not one of them: the usage
+        inside it is exactly what tripped the limit, so labelling it "no hit"
+        teaches a fit the opposite of the truth. EVERY kind of limit counts. A
+        window in which extra usage was bought and then exhausted exceeded the
+        ordinary allowance, and simply did not report this limit.
+        """
+        turns = self.groups.get(group)
+        if not turns:
+            return
+        limit_times = sorted(e["timestamp"] for e in limit_events
+                             if e.get("group", e["profile"]) == group)
+        end = turns[0].timestamp + duration
+        while end < turns[-1].timestamp:
+            i = bisect_left(limit_times, end - duration)
+            if i == len(limit_times) or limit_times[i] > end:
+                window = self.window(group, end - duration, end)
+                if window:
+                    yield end, window
+            end += stride
+
+
 def _calculate_window_costs(limit_events, sorted_turns, config, group_of=None,
                             duration=timedelta(hours=5)):
     """For each rate-limit event, total the cost in the window preceding it."""
     points = []
     group_of = group_of or {}
+    usage = _Usage(sorted_turns, group_of)
 
     # Only use conversation-source rate_limit events (not "allowed" telemetry)
     actual_limits = [e for e in limit_events
                      if e["source"] == "conversation"
                      or e.get("status") in ("rate_limited", "allowed_warning")]
-
-    # Index turns by budget group ONCE, keeping each list in timestamp order.
-    # A per-event scan of the whole turn list is O(events x turns), which is
-    # ~4e9 comparisons on a real fleet archive and takes longer than the rest
-    # of the report put together.
-    by_group = {}
-    for t in sorted_turns:
-        if t.model == "<synthetic>":
-            continue
-        by_group.setdefault(group_of.get(t.profile_name, t.profile_name), []).append(t)
-    group_times = {g: [t.timestamp for t in ts_] for g, ts_ in by_group.items()}
 
     for event in actual_limits:
         ts = event["timestamp"]
@@ -342,14 +383,7 @@ def _calculate_window_costs(limit_events, sorted_turns, config, group_of=None,
         # against the window -- filtering to the one dir that happened to log
         # the error undercounts the usage that actually caused it, by however
         # many dirs share the account.
-        turns_in_group = by_group.get(group)
-        if not turns_in_group:
-            continue
-        times = group_times[group]
-        lo = bisect_left(times, window_start)
-        hi = bisect_right(times, ts)
-        window_turns = turns_in_group[lo:hi]
-
+        window_turns = usage.window(group, window_start, ts)
         if not window_turns:
             continue
 
@@ -680,39 +714,13 @@ def _budget_timeline(points, sorted_turns, config, output_dir, group_of=None,
         # matching how the regression builds its controls. Doing it per profile
         # directory here would draw a different baseline from the one the model
         # is fitted on, for the same chart.
-        by_group = {}
-        for t in sorted_turns:
-            if t.model == "<synthetic>":
-                continue
-            by_group.setdefault(group_of.get(t.profile_name, t.profile_name), []).append(t)
-        group_times = {g: [t.timestamp for t in ts_] for g, ts_ in by_group.items()}
-
+        usage = _Usage(sorted_turns, group_of)
         non_hit_times = []
         non_hit_costs = []
-        for g, group_turns in by_group.items():
-            # Screen against EVERY limit event, matching how the regression
-            # builds its controls. Screening only against the plotted type
-            # leaves windows where extra usage was bought and exhausted sitting
-            # in the baseline as ordinary non-hit windows, at costs far above
-            # anything the plotted limit ever allowed.
-            limit_times = sorted(e["timestamp"] for e in (all_limit_events or [])
-                                 if (e.get("group") or e["profile"]) == g)
-            if not limit_times:
-                limit_times = sorted(p["window_end"] for p in points
-                                     if (p["event"].get("group")
-                                         or p["event"]["profile"]) == g)
-            times = group_times[g]
-            current = group_turns[0].timestamp + duration
-            last_ts = group_turns[-1].timestamp
-            while current < last_ts:
-                start = current - duration
-                i = bisect_left(limit_times, start)
-                if not (i < len(limit_times) and limit_times[i] <= current):
-                    wt = group_turns[bisect_left(times, start):bisect_right(times, current)]
-                    if wt:
-                        non_hit_times.append(current)
-                        non_hit_costs.append(sum(turn_cost(config, t) for t in wt))
-                current += stride
+        for g in usage.groups:
+            for end, wt in usage.controls(g, all_limit_events, duration, stride):
+                non_hit_times.append(end)
+                non_hit_costs.append(sum(turn_cost(config, t) for t in wt))
 
         # Plot non-hit windows as light background scatter
         if non_hit_times:
@@ -781,23 +789,7 @@ def _logistic_regression_analysis(limit_events, sorted_turns, config, output_dir
               + ", ".join(f"{n} {t}" for t, n in excluded.most_common()))
     print()
 
-    # Index turns by group ONCE, and keep a parallel timestamp list so a window
-    # is a bisect rather than a scan. Otherwise every limit event rescans its
-    # whole group, which is where this report spends most of its time.
-    by_group = {}
-    for t in sorted_turns:
-        if t.model == "<synthetic>":
-            continue
-        by_group.setdefault(group_of.get(t.profile_name, t.profile_name), []).append(t)
-    group_times = {g: [t.timestamp for t in ts_] for g, ts_ in by_group.items()}
-
-    def window_slice(g, start, end):
-        turns_in_group = by_group.get(g)
-        if not turns_in_group:
-            return []
-        times = group_times[g]
-        return turns_in_group[bisect_left(times, start):bisect_right(times, end)]
-
+    usage = _Usage(sorted_turns, group_of)
     windows = []
 
     # Collapse retries and per-directory copies into one event per limit window.
@@ -818,41 +810,15 @@ def _logistic_regression_analysis(limit_events, sorted_turns, config, output_dir
     for e in deduped_hits:
         ts = e["timestamp"]
         g = e.get("group", e["profile"])
-        wt = window_slice(g, ts - duration, ts)
+        wt = usage.window(g, ts - duration, ts)
         if wt:
             windows.append(_build_window(wt, config, hit=1))
 
     # Build non-hit windows per group
     groups_seen = set(e.get("group", e["profile"]) for e in deduped_hits)
     for g in groups_seen:
-        group_turns = by_group.get(g, [])
-        if not group_turns:
-            continue
-        # Controls are screened against EVERY limit event, not just the fitted
-        # type. A window in which extra usage was bought and then exhausted is
-        # not a clean negative: it exceeded the ordinary allowance and simply
-        # did not report THIS limit, so counting it as "no hit" teaches the fit
-        # that such weeks are fine. Sorted, so the containment test is a bisect.
-        group_limit_times = sorted(e["timestamp"] for e in conv
-                                   if e.get("group", e["profile"]) == g)
-        first_ts = group_turns[0].timestamp
-        last_ts = group_turns[-1].timestamp
-        current = first_ts + duration
-        while current < last_ts:
-            # A control must not CONTAIN a limit event. A window that does is
-            # not a negative: the usage inside it is exactly what tripped the
-            # limit, so labelling it "no hit" teaches the fit the opposite of
-            # the truth. Scaling with the window matters -- a fixed +/-1h zone
-            # rejects almost nothing from a 7-day window.
-            start = current - duration
-            i = bisect_left(group_limit_times, start)
-            contains_limit = (i < len(group_limit_times)
-                              and group_limit_times[i] <= current)
-            if not contains_limit:
-                wt = window_slice(g, start, current)
-                if wt:
-                    windows.append(_build_window(wt, config, hit=0))
-            current += stride
+        for _, wt in usage.controls(g, conv, duration, stride):
+            windows.append(_build_window(wt, config, hit=0))
 
     hit_count = sum(1 for w in windows if w["hit"])
     nohit_count = len(windows) - hit_count
