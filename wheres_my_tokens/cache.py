@@ -1,14 +1,15 @@
-"""Pickle-based caching for parsed Turn data."""
+"""Pickle-based caching for parsed Turn data, one entry per transcript file."""
 
 import os
 import pickle
 import sys
-import time
 from pathlib import Path
 
+from . import loader
 from .models import Profile, Turn
 
-CACHE_VERSION = 1
+# Raise this whenever a Turn, or the way that it is read, changes
+CACHE_VERSION = 2
 
 
 def get_cache_path() -> Path:
@@ -17,119 +18,67 @@ def get_cache_path() -> Path:
     return base / "wheres-my-tokens" / "turns.pkl"
 
 
-def load_cached_turns(profiles: list[Profile]) -> tuple[list[Turn], set[str]]:
-    """Load cached turns and return (turns, set_of_cached_file_paths).
-
-    Returns empty results if cache is missing or invalid.
-    """
-    cache_path = get_cache_path()
-    if not cache_path.exists():
-        return [], set()
-
-    try:
-        with open(cache_path, "rb") as f:
-            data = pickle.load(f)
-        if data.get("version") != CACHE_VERSION:
-            return [], set()
-        return data["turns"], set(data.get("file_mtimes", {}).keys())
-    except Exception:
-        return [], set()
-
-
-def save_cache(turns: list[Turn], file_mtimes: dict[str, float]) -> None:
-    """Save turns to pickle cache."""
-    cache_path = get_cache_path()
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    data = {
-        "version": CACHE_VERSION,
-        "turns": turns,
-        "file_mtimes": file_mtimes,
-        "saved_at": time.time(),
-    }
-    with open(cache_path, "wb") as f:
-        pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
-    print(f"  Cache saved to {cache_path}", file=sys.stderr)
-
-
 def load_with_cache(profiles: list[Profile], use_cache: bool = True,
                     refresh: bool = False) -> list[Turn]:
-    """Load turns, using cache for unchanged files.
+    """Load turns, parsing only the files that are new or have changed.
 
     If use_cache is False, skips cache entirely.
     If refresh is True, re-parses everything and updates cache.
     """
-    from .loader import extract_turns_from_file, load_all_turns
+    if not use_cache:
+        return loader.load_all_turns(profiles)
 
-    if not use_cache or refresh:
-        turns = load_all_turns(profiles)
-        if use_cache:
-            mtimes = _collect_mtimes(profiles)
-            save_cache(turns, mtimes)
-        return turns
+    files = _read_cache()
+    changed = 0
 
-    # Load cache
-    cache_path = get_cache_path()
-    cached_data = _load_raw_cache()
+    def read(path: Path, profile_name: str) -> list[Turn]:
+        nonlocal changed
+        # The profile is part of the key, as it is written into each Turn
+        key = (profile_name, str(path))
+        # Before parsing: a line added meanwhile then makes the entry out of date
+        stat = path.stat()
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        entry = files.get(key)
+        if refresh or entry is None or entry[0] != stamp:
+            entry = files[key] = (stamp, loader.extract_turns_from_file(path, profile_name))
+            changed += 1
+        return entry[1]
 
-    if cached_data is None:
-        # No valid cache — full load
-        turns = load_all_turns(profiles)
-        mtimes = _collect_mtimes(profiles)
-        save_cache(turns, mtimes)
-        return turns
+    turns = loader.load_all_turns(profiles, read=read)
 
-    cached_turns = cached_data["turns"]
-    cached_mtimes = cached_data.get("file_mtimes", {})
+    # Entries of the profiles that this run left out are kept
+    deleted = [key for key in files if not os.path.exists(key[1])]
+    for key in deleted:
+        del files[key]
 
-    # Find files that need re-parsing
-    current_files = {}
-    for profile in profiles:
-        projects_dir = profile.path / "projects"
-        if projects_dir.exists():
-            for f in projects_dir.rglob("*.jsonl"):
-                current_files[str(f)] = (f, profile.name, f.stat().st_mtime)
-
-    stale_files = []
-    for fpath, (path_obj, profile_name, mtime) in current_files.items():
-        if fpath not in cached_mtimes or cached_mtimes[fpath] < mtime:
-            stale_files.append((fpath, path_obj, profile_name))
-
-    if not stale_files:
-        print(f"  Cache hit: {len(cached_turns)} turns from cache", file=sys.stderr)
-        return cached_turns
-
-    # Remove turns from stale files and re-parse them
-    stale_paths = {f[0] for f in stale_files}
-    # We need to track which file each turn came from — but we don't store that.
-    # For simplicity, just do a full reload if there are stale files.
-    # This is still fast since we only do it when files change.
-    print(f"  {len(stale_files)} files changed since last cache, reloading...",
-          file=sys.stderr)
-    turns = load_all_turns(profiles)
-    mtimes = _collect_mtimes(profiles)
-    save_cache(turns, mtimes)
+    if changed or deleted:
+        _write_cache(files)
+    print(f"  Cache: {changed} files parsed, the rest unchanged", file=sys.stderr)
     return turns
 
 
-def _load_raw_cache() -> dict | None:
-    cache_path = get_cache_path()
-    if not cache_path.exists():
-        return None
+def _read_cache() -> dict:
+    """The cached files: (profile name, path) -> (stamp, turns)."""
     try:
-        with open(cache_path, "rb") as f:
+        with open(get_cache_path(), "rb") as f:
             data = pickle.load(f)
-        if data.get("version") != CACHE_VERSION:
-            return None
-        return data
+        return data["files"] if data["version"] == CACHE_VERSION else {}
     except Exception:
-        return None
+        return {}  # Missing, damaged, or from another version
 
 
-def _collect_mtimes(profiles: list[Profile]) -> dict[str, float]:
-    mtimes = {}
-    for profile in profiles:
-        projects_dir = profile.path / "projects"
-        if projects_dir.exists():
-            for f in projects_dir.rglob("*.jsonl"):
-                mtimes[str(f)] = f.stat().st_mtime
-    return mtimes
+def _write_cache(files: dict) -> None:
+    """Replace the cache in one step, so that a reader never sees half of it."""
+    cache_path = get_cache_path()
+    partial = cache_path.with_name(f"{cache_path.name}.{os.getpid()}")
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with open(partial, "wb") as f:
+                pickle.dump({"version": CACHE_VERSION, "files": files}, f,
+                            protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(partial, cache_path)
+        finally:
+            partial.unlink(missing_ok=True)
+    except OSError as e:
+        print(f"  Could not save the cache: {e}", file=sys.stderr)
