@@ -12,6 +12,7 @@ This report shows:
 """
 
 import os
+import textwrap
 from collections import defaultdict
 
 from ..config import turn_cost
@@ -362,8 +363,11 @@ def _what_to_change(turns, config):
             long_sessions += 1
     recommendations.append((
         excess, "up to {:.0f}% less", "Start fresh sessions more often",
-        f"In {long_sessions} long sessions, the turns after the 50th cost {format_cost(excess)} "
-        f"more than at the price of the first 25. Every turn reads the whole conversation again."
+        f"Every turn reads the whole conversation again. In {long_sessions} long "
+        f"session{'' if long_sessions == 1 else 's'}, the turns after the 50th cost "
+        f"{format_cost(excess)} more than at the price of the first 25. "
+        f"Do it between tasks, not in the middle of one: a fresh session writes its "
+        f"context to the cache again."
     ))
 
     # 5. Whole files written, against edits. Some of them were new files, which
@@ -385,7 +389,7 @@ def _what_to_change(turns, config):
 
     for i, (cost, meaning, title, detail) in enumerate(recommendations, 1):
         print(f"  {i}. {title} ({meaning.format(cost / total_cost * 100)})")
-        print(f"     {detail}")
+        print(textwrap.fill(detail, 76, initial_indent="     ", subsequent_indent="     "))
         print()
 
     if len(recommendations) > 1:

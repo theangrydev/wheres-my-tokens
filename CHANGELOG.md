@@ -1,0 +1,57 @@
+# Changes
+
+## 0.2.0
+
+Expect different numbers from the same data: this version counts some things that 0.1.0 missed, and no longer counts
+others twice.
+
+### What you may have to change
+
+- **`config.yaml` moved** from the top of the repository to `wheres_my_tokens/config.yaml`. If you edited it in a clone,
+  put your changes in a file of your own and pass it with `--config my.yaml`.
+- **`--config` adds to the shipped settings.** Your file only needs what you want to change. An entry for a model that
+  is already listed replaces that entry.
+- **`--config` with a missing file, and `--profile` with a missing folder, are errors.** Both were ignored.
+- **`--until` includes the day that it names**, and days are in your own time zone. They were UTC.
+- The cache is built again on the first run.
+
+### Fixed: the wrong numbers
+
+- Claude Code writes a line for each part of a response, and only the last line was read. Tool uses and thinking on the
+  other lines were missed, so the table of action types was wrong.
+- A session that is resumed or forked copies its history to a new file. Those requests were counted again.
+- Cache writes are priced by how long they are kept: 1.25 times the input price for 5 minutes, 2 times for an hour. Each
+  model had one of the two prices for all of them.
+- After a run on every profile, a run with `--profile` gave the numbers of all of them.
+- `analyze` took any two limits within 5 minutes for one, even of two accounts. It also split one limit in two at
+  midnight, or when some of its messages quoted a date and others didn't. It now uses the time zone in the message.
+- An error about another limit, such as the size of an image, was counted as a usage limit.
+- A request with no time was counted as today's.
+
+### Fixed: the reports
+
+- `limits` could promise a combined saving of more than 100%. It now gives the most that each change could save, or its
+  share of the budget, and doesn't add them up.
+- Subagents' turns no longer count as later turns of the main conversation.
+- The bars were 5 characters long at most, not 40, and showed dollars as if they were tokens.
+- The charts and the daily trend left out days without usage. The model chart left out all but five models.
+- `summary` said that longer sessions use exponentially more tokens. Twice as long is up to four times as many.
+
+### Fixed: crashes and lost files
+
+- **`clean` deleted the whole output folder**, with anything else that was in it. It now deletes only the charts and
+  the cache.
+- One broken line, or one character that isn't UTF-8, no longer costs the whole file.
+- Null token counts, usage that costs nothing, and an API key login no longer crash the reports.
+- Two profiles whose folders have the same name are kept apart.
+
+### New
+
+- `limits` shows the tokens that each project wrote to the cache.
+- Only the files that changed are read again, so most runs are quicker.
+- `examples/make_sample.py` writes a made-up profile to try the reports on.
+- A mistake in your settings file is an error that says where it is.
+
+## 0.1.0
+
+The first version.

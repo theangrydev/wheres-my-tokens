@@ -35,6 +35,8 @@ Logistic regression over ~1.4M real turns and every rate-limit event in them, fi
 
 *(Run `wheres-my-tokens analyze` to reproduce both on your own data)*
 
+**These figures were measured with version 0.1.0.** Version 0.2.0 counts some requests and limit events differently (see the [changes](CHANGELOG.md)), so a new run on the same data would give somewhat different ones. Each AUC is measured on the same windows that the model was fitted on, which flatters the models with more features.
+
 **Caveat on the weekly numbers:** its control windows overlap (see `analyze` below), so its AUC is a ranking rather than a calibrated probability, and its apparent edge over the 5-hour model is not a like-for-like comparison.
 
 ## Understand Your Usage
@@ -71,6 +73,55 @@ wheres-my-tokens visualize
 # Run all reports
 wheres-my-tokens all
 ```
+
+It only reads your files, and sends nothing anywhere. It writes the charts to `./output`, and a cache to `~/.cache/wheres-my-tokens`. `wheres-my-tokens clean` deletes both, and leaves alone anything else in that folder.
+
+## A Worked Example
+
+Try it on made-up data first. In a clone of this repository:
+
+```bash
+python3 examples/make_sample.py sample
+wheres-my-tokens --profile sample/.claude limits
+```
+
+The sample has two projects, with 150 turns of the same work in each. In `shop` they are all in one long session. In `blog` they are in five short ones, with a subagent of 20 turns on a small model.
+
+```text
+Project         Limit Cost  % of Total  Cache Written  Turns  Avg Cost/Turn
+──────────────  ──────────  ──────────  ─────────────  ─────  ─────────────
+/home/ada/shop      $11.38       61.0%         407.2K    150          $0.08
+/home/ada/blog       $7.27       39.0%         545.2K    170          $0.04
+```
+
+**The long session costs over half as much again for the same work.** Every turn reads the whole conversation from the cache again, so each turn costs more than the one before:
+
+```text
+Turn Position  Samples  Avg Cost/Turn  vs First 10
+─────────────  ───────  ─────────────  ───────────
+turns 1-10          60          $0.05         1.0x
+turns 11-25         90          $0.05         0.9x
+turns 26-50         50          $0.05         1.0x
+turns 51-100        50          $0.07         1.4x
+turns 100+          50          $0.10         1.9x
+```
+
+**But the short sessions write more to the cache**, as each one starts by writing its context again. That matters, because cache creation is what predicts limit hits best (see above). So the advice at the end of the report has two sides:
+
+```text
+  1. Start fresh sessions more often (up to 22% less)
+     Every turn reads the whole conversation again. In 1 long session, the
+     turns after the 50th cost $4.01 more than at the price of the first 25.
+     Do it between tasks, not in the middle of one: a fresh session writes
+     its context to the cache again.
+```
+
+### What the numbers mean
+
+- **A turn** is one request to the model. One prompt of yours can take many turns, as Claude calls its tools.
+- **Limit cost** is what the tokens would cost on the API. It is not what you pay on a subscription, and not the limit's own formula, which isn't published. It puts all the token types on one scale.
+- **Cache written** is the context that a turn added to the cache. **Cache read** is the context that it reused.
+- **"Up to 22% less"** is the most that a change could save, and not a promise. The recommendations overlap, so don't add them up.
 
 ## What You'll Learn
 
@@ -129,20 +180,50 @@ Grey dots are windows that did *not* hit a limit, so the gap between the clouds 
 
 ## Filtering
 
+These go before the name of the report:
+
 ```bash
-wheres-my-tokens --since 2025-03-01 limits          # last month
+wheres-my-tokens --since 2026-12-01 limits          # from that day on
+wheres-my-tokens --until 2026-12-31 limits          # up to that day, included
 wheres-my-tokens --project my-app limits            # specific project
 wheres-my-tokens --model opus limits                # specific model
 wheres-my-tokens --profile-filter claude-other all  # specific profile
+wheres-my-tokens -n 5 limits                        # the first 5 of each list
 ```
+
+Days are in your own time zone. `analyze` needs all your data, so it takes only `--profile-filter`.
 
 ## Configuration
 
-Edit `config.yaml` for model pricing and settings.
+The tool comes with [settings](wheres_my_tokens/config.yaml) that list the price of each model. To change them, write a file with only what differs:
+
+```yaml
+top_n: 10
+output_dir: ./charts
+pricing:
+  my-model:                   # In USD per million tokens
+    input: 4.0
+    output: 20.0
+    cache_creation_5m: 5.0    # Cache writes that are kept for 5 minutes
+    cache_creation_1h: 8.0    # and for 1 hour
+    cache_read: 0.2
+```
+
+```bash
+wheres-my-tokens --config my.yaml limits
+```
+
+## Troubleshooting
+
+- **"No Claude Code profiles found"**: it looks for folders in your home folder whose names start with `.claude`. Name any other one with `--profile`, as often as you need.
+- **"No prices for ..., so its costs are a guess"**: the model is newer than this version. Add its prices as shown above.
+- **There is less data than you expected**: Claude Code deletes old transcripts, after 30 days unless you change `cleanupPeriodDays` in its settings. The tool can only count those that are still there.
+- **"Not enough ... limit events"**: `analyze` needs at least 5 hits of a limit to say anything about it.
+- **The numbers look out of date**: files that changed are read again by themselves. `--refresh-cache` reads all of them again.
 
 ## How It Works
 
-Streams through `~/.claude/projects/**/*.jsonl` files, deduplicates by `requestId`, and builds a database of API turns with token breakdowns. First run takes ~30s; subsequent runs use a pickle cache.
+Streams through `~/.claude/projects/**/*.jsonl` files, counts each `requestId` once (resuming or forking a session copies its history to a new file), and builds a database of API turns with token breakdowns. First run takes ~30s; subsequent runs use a pickle cache, and read only the files that changed.
 
 Uses rate-limit messages in the transcripts as ground-truth calibration points for the limit model.
 

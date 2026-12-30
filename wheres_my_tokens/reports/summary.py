@@ -102,5 +102,5 @@ def run(ctx):
     print(f"  Cache reads account for {cache_pct:.1f}% of all tokens.")
     print(f"  This means the conversation context (system prompt + history + tool results)")
     print(f"  is re-read from cache on every turn, so a session that is twice as long")
-    print(f"  uses about four times the tokens.")
+    print(f"  can use up to four times the tokens.")
     print()
