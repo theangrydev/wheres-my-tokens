@@ -79,7 +79,7 @@ _RESET_RE = re.compile(
 # automatic compaction failed: You've hit your weekly limit · resets 9pm". A
 # bare "limit" is not enough: requests have limits on tokens and images too.
 _QUOTED_LIMIT_RE = re.compile(
-    r"resets\s+\S|hit your .*limit|(?:session|weekly|usage|5.hour) limit|"
+    r"resets\s+\S|(?:hit|reached) your .*limit|(?:session|weekly|usage|5.hour) limit|"
     r"out of (?:extra usage|usage credits)|rate limit reached",
     re.IGNORECASE,
 )

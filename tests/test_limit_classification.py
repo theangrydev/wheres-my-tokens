@@ -216,6 +216,10 @@ class ClassifyTest(unittest.TestCase):
                           "or switch models with /model."),
             "model")
         self.assertEqual(self.classify("You've hit your Opus limit · resets 9pm (UTC)"), "model")
+        self.assertEqual(
+            self.classify("Prompt is too long · automatic compaction failed: "
+                          "You've reached your Sonnet limit", error="invalid_request"),
+            "model")
 
     def test_ordinary_invalid_request_is_not_a_limit_event(self):
         self.assertEqual(self.events("malformed tool input", "invalid_request"), [])

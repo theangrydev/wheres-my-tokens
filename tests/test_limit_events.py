@@ -180,6 +180,12 @@ class ControlWindowTest(unittest.TestCase):
         self.assertEqual(self.ends(usage, "one", [self.limit(10, "one")]), [5])
         self.assertEqual(self.ends(usage, "one", [self.limit(7, "two")]), [5, 10, 15])
 
+    def test_any_kind_of_limit_leaves_its_window_out(self):
+        # Work that one model's own limit cut short isn't ordinary use either
+        for kind in ("5-hour", "weekly", "model", "extra-usage", "credits", "unknown"):
+            event = self.limit(7, "one") | {"limit_type": kind}
+            self.assertEqual(self.ends(_Usage(self.turns), "one", [event]), [5, 15], kind)
+
     def test_only_while_the_limit_is_known_to_be_in_force(self):
         # Months after a limit was lifted counted as months of not hitting it
         usage = _Usage(self.turns)
