@@ -3,6 +3,7 @@
 import argparse
 import sys
 import time
+from datetime import date, datetime
 from pathlib import Path
 
 from . import __version__
@@ -62,15 +63,11 @@ def build_sessions(turns: list[Turn], config: dict) -> list[Session]:
 
 def apply_filters(turns: list[Turn], args) -> list[Turn]:
     """Apply CLI filter arguments to turns."""
-    from datetime import datetime, timezone
-
     filtered = turns
     if hasattr(args, "since") and args.since:
-        since = datetime.strptime(args.since, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-        filtered = [t for t in filtered if t.timestamp >= since]
+        filtered = [t for t in filtered if t.day >= args.since]
     if hasattr(args, "until") and args.until:
-        until = datetime.strptime(args.until, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-        filtered = [t for t in filtered if t.timestamp <= until]
+        filtered = [t for t in filtered if t.day <= args.until]
     if hasattr(args, "project") and args.project:
         pat = args.project.lower()
         filtered = [t for t in filtered if pat in t.project_path.lower()]
@@ -81,6 +78,19 @@ def apply_filters(turns: list[Turn], args) -> list[Turn]:
         pat = args.profile_filter.lower()
         filtered = [t for t in filtered if pat in t.profile_name.lower()]
     return filtered
+
+
+def _day(text: str) -> date:
+    try:
+        return datetime.strptime(text, "%Y-%m-%d").date()
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a date like YYYY-MM-DD") from None
+
+
+def _positive(text: str) -> int:
+    if not text.isdecimal() or int(text) == 0:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number above 0")
+    return int(text)
 
 
 def main(argv=None):
@@ -101,13 +111,14 @@ def main(argv=None):
                         help="Force re-parse all files")
     parser.add_argument("--config", type=str, default=None,
                         help="Path to config.yaml")
-    parser.add_argument("--since", type=str, help="Only data from this date (YYYY-MM-DD)")
-    parser.add_argument("--until", type=str, help="Only data up to this date (YYYY-MM-DD)")
+    parser.add_argument("--since", type=_day, help="Only data from this day on (YYYY-MM-DD)")
+    parser.add_argument("--until", type=_day,
+                        help="Only data up to and including this day (YYYY-MM-DD)")
     parser.add_argument("--project", type=str, help="Filter by project name")
     parser.add_argument("--model", type=str, help="Filter by model name")
     parser.add_argument("--profile-filter", type=str, dest="profile_filter",
                         help="Filter by profile name")
-    parser.add_argument("-n", type=int, default=None, help="Top-N items in reports")
+    parser.add_argument("-n", type=_positive, default=None, help="Top-N items in reports")
     parser.add_argument("--output-dir", type=str, default=None,
                         help="Output directory for charts")
 

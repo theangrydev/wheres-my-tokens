@@ -33,7 +33,7 @@ def _gen_daily_by_token_type(ctx, output_dir):
         "input": 0, "output": 0, "cache_create": 0, "cache_read": 0,
     })
     for t in ctx.turns:
-        day = t.timestamp.strftime("%Y-%m-%d")
+        day = t.day.isoformat()
         d = day_totals[day]
         d["input"] += t.input_tokens
         d["output"] += t.output_tokens
@@ -126,7 +126,7 @@ def _gen_model_timeline(ctx, output_dir):
 
     day_models = defaultdict(lambda: defaultdict(int))
     for t in ctx.turns:
-        day = t.timestamp.strftime("%Y-%m-%d")
+        day = t.day.isoformat()
         day_models[day][t.model] += t.total_tokens
 
     sorted_days = sorted(day_models.keys())

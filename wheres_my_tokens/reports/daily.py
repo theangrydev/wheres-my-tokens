@@ -22,7 +22,7 @@ def run(ctx):
     })
 
     for t in turns:
-        day = t.timestamp.strftime("%Y-%m-%d")
+        day = t.day.isoformat()
         d = days[day]
         d["input"] += t.input_tokens
         d["output"] += t.output_tokens

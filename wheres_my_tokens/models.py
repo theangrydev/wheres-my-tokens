@@ -1,7 +1,7 @@
 """Data models for token usage analysis."""
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 
@@ -54,6 +54,11 @@ class Turn:
     is_sidechain: bool = False
     version: str = ""
     cwd: str = ""
+
+    @property
+    def day(self) -> date:
+        """The day it happened, in the computer's own time zone."""
+        return self.timestamp.astimezone().date()
 
     @property
     def total_tokens(self) -> int:

@@ -23,9 +23,8 @@ def run(ctx):
     total_cache_read = sum(t.cache_read_input_tokens for t in turns)
     total_all = total_input + total_output + total_cache_create + total_cache_read
 
-    dates = [t.timestamp for t in turns]
-    min_date = min(dates).strftime("%Y-%m-%d")
-    max_date = max(dates).strftime("%Y-%m-%d")
+    min_date = min(turns, key=lambda t: t.timestamp).day
+    max_date = max(turns, key=lambda t: t.timestamp).day
 
     # Per-profile breakdown
     profiles_seen = sorted(set(t.profile_name for t in turns))
