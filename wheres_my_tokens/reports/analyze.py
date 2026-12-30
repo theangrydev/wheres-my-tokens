@@ -337,8 +337,13 @@ class _Usage:
         times = self._times.get(group, [])
         return self.groups.get(group, [])[bisect_left(times, start):bisect_right(times, end)]
 
-    def controls(self, group, limit_events, duration, stride):
+    def controls(self, group, limit_events, duration, stride, hit_times):
         """The windows of a group in which no limit was hit, as (end, turns).
+
+        Only those that end between the first and the last of hit_times, the
+        hits of the limit in question. Outside them nothing shows that this
+        limit was in force, and heavy use under a limit that has been lifted
+        would teach a fit that heavy use is safe.
 
         A window that contains a limit event is not one of them: the usage
         inside it is exactly what tripped the limit, so labelling it "no hit"
@@ -347,14 +352,15 @@ class _Usage:
         ordinary allowance, and simply did not report this limit.
         """
         turns = self.groups.get(group)
-        if not turns:
+        if not turns or not hit_times:
             return
+        first, last = min(hit_times), max(hit_times)
         limit_times = sorted(e["timestamp"] for e in limit_events
                              if e.get("group", e["profile"]) == group)
         end = turns[0].timestamp + duration
         while end < turns[-1].timestamp:
             i = bisect_left(limit_times, end - duration)
-            if i == len(limit_times) or limit_times[i] > end:
+            if first <= end <= last and (i == len(limit_times) or limit_times[i] > end):
                 window = self.window(group, end - duration, end)
                 if window:
                     yield end, window
@@ -717,8 +723,9 @@ def _budget_timeline(points, sorted_turns, config, output_dir, group_of=None,
         usage = _Usage(sorted_turns, group_of)
         non_hit_times = []
         non_hit_costs = []
+        hit_times = [p["window_end"] for p in points]
         for g in usage.groups:
-            for end, wt in usage.controls(g, all_limit_events, duration, stride):
+            for end, wt in usage.controls(g, all_limit_events, duration, stride, hit_times):
                 non_hit_times.append(end)
                 non_hit_costs.append(sum(turn_cost(config, t) for t in wt))
 
@@ -728,15 +735,13 @@ def _budget_timeline(points, sorted_turns, config, output_dir, group_of=None,
                        label=f"Non-hit {label} windows ({len(non_hit_times)})", zorder=1)
 
         # Plot limit-hit points
-        hit_times = [p["window_end"] for p in points]
         hit_costs = [p["cost"] for p in points]
         ax.scatter(hit_times, hit_costs, color="#c0392b", s=60, alpha=0.9,
                    edgecolors="#922b21", linewidth=0.5, label=f"Limit hits ({len(points)})",
                    zorder=3)
 
         # Trim x-axis to data range
-        min_date = min(p["window_end"] for p in points)
-        max_date = max(p["window_end"] for p in points)
+        min_date, max_date = min(hit_times), max(hit_times)
         pad = (max_date - min_date) * 0.03
         ax.set_xlim(min_date - pad, max_date + pad)
 
@@ -816,8 +821,9 @@ def _logistic_regression_analysis(limit_events, sorted_turns, config, output_dir
 
     # Build non-hit windows per group
     groups_seen = set(e.get("group", e["profile"]) for e in deduped_hits)
+    hit_times = [e["timestamp"] for e in deduped_hits]
     for g in groups_seen:
-        for _, wt in usage.controls(g, conv, duration, stride):
+        for _, wt in usage.controls(g, conv, duration, stride, hit_times):
             windows.append(_build_window(wt, config, hit=0))
 
     hit_count = sum(1 for w in windows if w["hit"])

@@ -29,6 +29,8 @@ others twice.
 - `analyze` took any two limits within 5 minutes for one, even of two accounts. It also split one limit in two at
   midnight, or when some of its messages quoted a date and others didn't. It now uses the time zone in the message.
 - A retry just after a 5-hour reset could be taken for a weekly limit.
+- `analyze` compared the windows that hit a limit with every other one, even from before the first hit or after the last,
+  when that limit may not have been in force. It now takes only those in between.
 - An error about another limit, such as the size of an image, was counted as a usage limit.
 - A request with no time was counted as today's.
 
@@ -41,7 +43,8 @@ others twice.
 - In the chart of sessions, long sessions covered all the others. The largest bubble now has a fixed size, and the scales
   are logarithmic.
 - The bars were 5 characters long at most, not 40, and showed dollars as if they were tokens.
-- The charts and the daily trend left out days without usage. The model chart left out all but five models.
+- The charts and the daily trend left out days without usage. The model chart left out all but five models. It
+  now names eight and adds up the others.
 - `summary` said that longer sessions use exponentially more tokens. Twice as long is up to four times as many.
 
 ### Fixed: crashes and lost files
@@ -59,6 +62,7 @@ others twice.
 - `limits` shows the tokens that each project wrote to the cache.
 - Only the files that changed are read again, so most runs are quicker.
 - `examples/make_sample.py` writes a made-up profile to try the reports on.
+
 ## 0.1.0
 
 The first version.

@@ -38,7 +38,7 @@ def daily_token_types(turns: list[Turn]) -> tuple[list[date], dict[str, list[int
 
 
 def daily_model_tokens(turns: list[Turn],
-                       top: int = 5) -> tuple[list[date], dict[str, list[int]]]:
+                       top: int = 8) -> tuple[list[date], dict[str, list[int]]]:
     """Tokens of the most used models on each day, and of the others together."""
     by_model = Counter()
     for t in turns:
@@ -152,14 +152,17 @@ def _gen_model_timeline(ctx, output_dir):
     days, models = daily_model_tokens(ctx.turns)
 
     plt = pyplot()
-    colors = ["#e74c3c", "#3498db", "#2ecc71", "#f39c12", "#9b59b6", "#95a5a6"]
+    # Neighbours in this order can be told apart with any kind of colour vision.
+    # The last one is for the other models.
+    colors = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2",
+              "#ec4647", "#95a5a6"]
 
     fig, ax = plt.subplots(figsize=(14, 6))
     bottom = [0] * len(days)
     for (model, tokens), color in zip(models.items(), colors):
         values = [n / 1e9 for n in tokens]
         ax.bar(days, values, bottom=bottom, color=color,
-               label=model[:25], width=0.8, alpha=0.8)
+               label=model[:25], width=0.8)
         bottom = [b + v for b, v in zip(bottom, values)]
 
     ax.set_ylabel("Tokens (Billions)", fontsize=12)

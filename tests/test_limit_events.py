@@ -165,9 +165,10 @@ class ControlWindowTest(unittest.TestCase):
         self.turns = [Turn(f"{name}{i}", "s", name, "d", "/d", "m", self.start + i * self.HOUR)
                       for i in range(21) for name in ("one", "two")]
 
-    def ends(self, usage, group, events, stride=5):
+    def ends(self, usage, group, events, stride=5, hits=(0, 20)):
         return [(end - self.start) // self.HOUR
-                for end, _ in usage.controls(group, events, 5 * self.HOUR, stride * self.HOUR)]
+                for end, _ in usage.controls(group, events, 5 * self.HOUR, stride * self.HOUR,
+                                             [self.start + hour * self.HOUR for hour in hits])]
 
     def limit(self, hour, group):
         return {"timestamp": self.start + hour * self.HOUR, "group": group, "profile": group}
@@ -178,6 +179,13 @@ class ControlWindowTest(unittest.TestCase):
         self.assertEqual(self.ends(usage, "one", [self.limit(7, "one")]), [5, 15])
         self.assertEqual(self.ends(usage, "one", [self.limit(10, "one")]), [5])
         self.assertEqual(self.ends(usage, "one", [self.limit(7, "two")]), [5, 10, 15])
+
+    def test_only_while_the_limit_is_known_to_be_in_force(self):
+        # Months after a limit was lifted counted as months of not hitting it
+        usage = _Usage(self.turns)
+        self.assertEqual(self.ends(usage, "one", [], hits=(12, 6)), [10])
+        self.assertEqual(self.ends(usage, "one", [], hits=(5, 10)), [5, 10])
+        self.assertEqual(self.ends(usage, "one", [], hits=()), [])
 
     def test_windows_can_overlap(self):
         self.assertEqual(self.ends(_Usage(self.turns), "one", [], stride=4), [5, 9, 13, 17])
