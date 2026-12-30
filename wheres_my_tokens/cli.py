@@ -8,7 +8,7 @@ from pathlib import Path
 
 from . import __version__
 from .cache import load_with_cache
-from .config import discover_profiles, guessed_pricing, load_config
+from .config import ConfigError, discover_profiles, guessed_pricing, load_config
 from .models import Turn, Session
 
 # Every file that the reports write to the output folder, for clean to delete
@@ -94,6 +94,14 @@ def _positive(text: str) -> int:
 
 
 def main(argv=None):
+    try:
+        _main(argv)
+    except ConfigError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def _main(argv):
     parser = argparse.ArgumentParser(
         prog="wheres-my-tokens",
         description=(
@@ -110,7 +118,7 @@ def main(argv=None):
     parser.add_argument("--refresh-cache", action="store_true",
                         help="Force re-parse all files")
     parser.add_argument("--config", type=str, default=None,
-                        help="Path to config.yaml")
+                        help="Your own settings file, for prices, output_dir and top_n")
     parser.add_argument("--since", type=_day, help="Only data from this day on (YYYY-MM-DD)")
     parser.add_argument("--until", type=_day,
                         help="Only data up to and including this day (YYYY-MM-DD)")
@@ -176,8 +184,8 @@ def main(argv=None):
     # Load config
     config_path = Path(args.config) if args.config else None
     config = load_config(config_path)
-    top_n = args.n or config.get("top_n", 20)
-    output_dir = Path(args.output_dir or config.get("output_dir", "./output"))
+    top_n = args.n or config["top_n"]
+    output_dir = Path(args.output_dir or config["output_dir"])
 
     # Discover profiles
     profiles = discover_profiles(args.profiles)
@@ -219,7 +227,8 @@ def main(argv=None):
     # A missing price is otherwise invisible, as the reports still print a cost
     for model, entry in guessed_pricing(config, (t.model for t in turns)).items():
         print(f"  Warning: no prices for {model}, so its costs are a guess "
-              f"(using {entry}). Add it to config.yaml.", file=sys.stderr)
+              f"(using {entry}). Add it to your own settings file and pass that "
+              f"with --config.", file=sys.stderr)
 
     # Build sessions
     sessions = build_sessions(turns, config)
@@ -286,7 +295,7 @@ def _run_clean(config_path=None, output_dir=None):
     from .cache import get_cache_path
 
     config = load_config(config_path)
-    out = Path(output_dir or config.get("output_dir", "./output"))
+    out = Path(output_dir or config["output_dir"])
 
     cleaned = []
 

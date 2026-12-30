@@ -32,4 +32,4 @@ wheres-my-tokens = "wheres_my_tokens.cli:main"
 include = ["wheres_my_tokens*"]
 
 [tool.setuptools.package-data]
-wheres_my_tokens = ["../config.yaml"]
+wheres_my_tokens = ["config.yaml"]
