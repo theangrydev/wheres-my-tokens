@@ -10,6 +10,13 @@ from .cache import load_with_cache
 from .config import discover_profiles, guessed_pricing, load_config
 from .models import Turn, Session
 
+# Every file that the reports write to the output folder, for clean to delete
+CHARTS = ["daily_usage.png", "session_bubble.png", "model_timeline.png"] + [
+    f"{window}/{chart}.png"
+    for window in ("5h", "1w")
+    for chart in ("calibration_scatter", "budget_timeline", "logistic_regression")
+]
+
 
 def build_sessions(turns: list[Turn], config: dict) -> list[Session]:
     """Aggregate turns into sessions."""
@@ -260,21 +267,28 @@ def _run_visualize(ctx: ReportContext):
 
 
 def _run_clean(config_path=None, output_dir=None):
-    """Delete generated output and caches."""
-    import shutil
+    """Delete the charts and the cache, and nothing else.
+
+    The output folder can be any folder the user names, so only the files that
+    this tool writes may go, and a folder only if that leaves it empty.
+    """
     from .cache import get_cache_path
-    from .config import load_config
 
     config = load_config(config_path)
     out = Path(output_dir or config.get("output_dir", "./output"))
 
     cleaned = []
 
-    # Delete output directory
-    if out.exists():
-        count = sum(1 for _ in out.iterdir())
-        shutil.rmtree(out)
-        cleaned.append(f"output ({count} files): {out}")
+    charts = [out / name for name in CHARTS if (out / name).is_file()]
+    for chart in charts:
+        chart.unlink()
+    if charts:
+        cleaned.append(f"{len(charts)} charts: {out}")
+        for folder in sorted({chart.parent for chart in charts} | {out}, reverse=True):
+            try:
+                folder.rmdir()
+            except OSError:
+                pass  # Something else is in it, or it is the current folder
 
     # Delete pickle cache
     cache_path = get_cache_path()
