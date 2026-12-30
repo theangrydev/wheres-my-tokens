@@ -85,6 +85,10 @@ _QUOTED_LIMIT_RE = re.compile(
 )
 
 
+# "You've reached your Fable 5 limit."
+_MODEL_LIMIT_RE = re.compile(r"your (?:opus|sonnet|haiku|fable)\b[\w. ]* limit", re.IGNORECASE)
+
+
 @lru_cache(maxsize=None)
 def _time_zone(name):
     """The time zone with this name, or UTC if this computer doesn't know it.
@@ -198,6 +202,10 @@ def _find_rate_limit_events(profiles):
                             # only the ones that quote a limit as their cause.
                             if error == "invalid_request" and not _QUOTED_LIMIT_RE.search(text):
                                 continue
+                            # "Server is temporarily limiting requests (not
+                            # your usage limit)": the server was busy.
+                            if "not your usage limit" in text.lower():
+                                continue
 
                             events.append({
                                 "timestamp": ts,
@@ -279,6 +287,9 @@ def _find_rate_limit_events(profiles):
                 # A 5-hour window can never reset more than 5h out; allow an
                 # hour of slop, as the quoted time is rounded.
                 e["limit_type"] = "5-hour" if delta <= 6 else "weekly"
+        elif _MODEL_LIMIT_RE.search(text):
+            # One model's own limit: the others can still be used.
+            e["limit_type"] = "model"
         elif e.get("hours_till_reset") and e["hours_till_reset"] > 24:
             e["limit_type"] = "weekly"
         elif e.get("hours_till_reset") and e["hours_till_reset"] <= 5:

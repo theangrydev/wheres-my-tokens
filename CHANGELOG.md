@@ -31,7 +31,8 @@ others twice.
 - A retry just after a 5-hour reset could be taken for a weekly limit.
 - `analyze` compared the windows that hit a limit with every other one, even from before the first hit or after the last,
   when that limit may not have been in force. It now takes only those in between.
-- An error about another limit, such as the size of an image, was counted as a usage limit.
+- An error about another limit, such as the size of an image or a server that was busy, was counted as a usage limit.
+- The limit of one model, such as "You've reached your Fable 5 limit", wasn't recognised.
 - A request with no time was counted as today's.
 
 ### Fixed: the reports

@@ -210,7 +210,23 @@ class ClassifyTest(unittest.TestCase):
                           error="invalid_request"),
             "weekly")
 
+    def test_the_limit_of_one_model(self):
+        self.assertEqual(
+            self.classify("You've reached your Fable 5 limit. Run /usage-credits to continue "
+                          "or switch models with /model."),
+            "model")
+        self.assertEqual(self.classify("You've hit your Opus limit · resets 9pm (UTC)"), "model")
+
     def test_ordinary_invalid_request_is_not_a_limit_event(self):
+        self.assertEqual(self.events("malformed tool input", "invalid_request"), [])
+
+    def test_a_busy_server_is_not_a_limit_event(self):
+        text = ("API Error: Server is temporarily limiting requests (not your usage limit) "
+                "· Rate limited")
+        for error in ("rate_limit", "invalid_request"):
+            self.assertEqual(self.events(text, error), [])
+
+    def events(self, text, error):
         import json
         import tempfile
         from pathlib import Path
@@ -220,11 +236,11 @@ class ClassifyTest(unittest.TestCase):
             proj.mkdir(parents=True)
             rec = {
                 "timestamp": "2026-08-15T14:00:00Z",
-                "error": "invalid_request",
-                "message": {"content": [{"type": "text", "text": "malformed tool input"}]},
+                "error": error,
+                "message": {"content": [{"type": "text", "text": text}]},
             }
             (proj / "a.jsonl").write_text(json.dumps(rec) + "\n")
-            self.assertEqual(_find_rate_limit_events([FakeProfile(Path(d))]), [])
+            return _find_rate_limit_events([FakeProfile(Path(d))])
 
 
 if __name__ == "__main__":
