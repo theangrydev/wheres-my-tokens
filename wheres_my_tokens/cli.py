@@ -175,6 +175,11 @@ def _main(argv):
                    output_dir=args.output_dir)
         return
 
+    if args.command == "analyze" and any([args.project, args.model, args.since, args.until]):
+        print("Error: --project, --model, --since, and --until filters cannot be used with the 'analyze' command.", file=sys.stderr)
+        print("The statistical calibration requires your complete, unfiltered token history to calculate limit budgets accurately.", file=sys.stderr)
+        sys.exit(1)
+
     # Load config
     config_path = Path(args.config) if args.config else None
     config = load_config(config_path)
@@ -199,17 +204,6 @@ def _main(argv):
     )
     elapsed = time.time() - t0
     print(f"  Loaded {len(turns)} turns in {elapsed:.1f}s", file=sys.stderr)
-
-    # Apply filters
-    if args.command == "analyze" and any([
-        getattr(args, "project", None),
-        getattr(args, "model", None),
-        getattr(args, "since", None),
-        getattr(args, "until", None)
-    ]):
-        print("Error: --project, --model, --since, and --until filters cannot be used with the 'analyze' command.", file=sys.stderr)
-        print("The statistical calibration requires your complete, unfiltered token history to calculate limit budgets accurately.", file=sys.stderr)
-        sys.exit(1)
 
     turns = apply_filters(turns, args)
     if not turns:

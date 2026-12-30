@@ -53,7 +53,7 @@ def daily_model_tokens(turns: list[Turn],
     return days, {name: [by_day[name][day] for day in days] for name in names}
 
 
-def _pyplot():
+def pyplot():
     """matplotlib, set to write files without needing a screen."""
     import matplotlib
     matplotlib.use("Agg")
@@ -91,7 +91,7 @@ def _gen_daily_by_token_type(ctx, output_dir):
     if not active_types:
         return
 
-    plt = _pyplot()
+    plt = pyplot()
     fig, axes = plt.subplots(len(active_types), 1, figsize=(14, 3.5 * len(active_types)),
                              sharex=True, squeeze=False)
 
@@ -116,7 +116,7 @@ def _gen_session_bubble(ctx, output_dir):
     if not sessions:
         return
 
-    plt = _pyplot()
+    plt = pyplot()
     durations = [s.duration_seconds / 60 for s in sessions]
     costs = [s.estimated_cost_usd for s in sessions]
     sizes = [max(s.turn_count * 3, 10) for s in sessions]
@@ -142,7 +142,7 @@ def _gen_model_timeline(ctx, output_dir):
     """Timeline showing model usage over time."""
     days, models = daily_model_tokens(ctx.turns)
 
-    plt = _pyplot()
+    plt = pyplot()
     colors = ["#e74c3c", "#3498db", "#2ecc71", "#f39c12", "#9b59b6", "#95a5a6"]
 
     fig, ax = plt.subplots(figsize=(14, 6))

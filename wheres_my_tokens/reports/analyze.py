@@ -10,14 +10,18 @@ Data science approach to reverse-engineering Anthropic's limit formula:
 import json
 import re
 from bisect import bisect_left, bisect_right
-from datetime import datetime, timedelta
+from datetime import timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from ..config import turn_cost
 from ..formatting import (
     format_cost, format_number, format_tokens,
     section_header, subsection_header, table,
 )
+from ..loader import find_transcripts, parse_time
+from ..visualizations import pyplot
 
 
 # The two limits are separate buckets with separate causes, so each gets its
@@ -65,23 +69,39 @@ _RESET_RE = re.compile(
     r"resets\s+"
     r"(?:(?P<mon>jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+"
     r"(?P<day>\d{1,2})\s*(?:,|\s+at)?\s*)?"
-    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>am|pm)",
+    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>am|pm)"
+    r"(?:\s*\((?P<zone>[^)]+)\))?",
+    re.IGNORECASE,
+)
+
+# A usage limit quoted inside another error, such as "Prompt is too long ·
+# automatic compaction failed: You've hit your weekly limit · resets 9pm". A
+# bare "limit" is not enough: requests have limits on tokens and images too.
+_QUOTED_LIMIT_RE = re.compile(
+    r"resets\s+\S|hit your .*limit|(?:session|weekly|usage|5.hour) limit|"
+    r"out of (?:extra usage|usage credits)|rate limit reached",
     re.IGNORECASE,
 )
 
 
-def _reset_delta_hours(text, event_ts):
-    """Hours from the event to the reset time quoted in its message text.
+@lru_cache(maxsize=None)
+def _time_zone(name):
+    """The time zone with this name, or UTC if this computer doesn't know it.
 
-    Returns None if no reset time is present. The timezone label in the text
-    ("(UTC)" / "(Europe/London)") is deliberately NOT resolved: callers use this
-    only to separate a same-day reset from one days away, so an hour of DST slop
-    cannot change the answer, and resolving it would add a tzdata dependency for
-    no gain.
+    Windows has no list of time zones of its own (the tzdata package has one).
     """
+    try:
+        return ZoneInfo(name)
+    except (KeyError, ValueError, OSError):
+        return timezone.utc
+
+
+def _reset_time(text, event_ts):
+    """The moment of the reset that a message quotes, or None if it has none."""
     m = _RESET_RE.search(text or "")
     if not m:
         return None
+    event_ts = event_ts.astimezone(_time_zone(m.group("zone") or "UTC"))
     hour = int(m.group("hour")) % 12
     if m.group("ampm").lower() == "pm":
         hour += 12
@@ -109,7 +129,14 @@ def _reset_delta_hours(text, event_ts):
         if reset < event_ts:
             reset += timedelta(days=1)
 
-    return (reset - event_ts).total_seconds() / 3600.0
+    # Through UTC, so that a clock change in between is counted
+    return reset.astimezone(timezone.utc)
+
+
+def _reset_delta_hours(text, event_ts):
+    """Hours from the event to the reset time quoted in its message text."""
+    reset = _reset_time(text, event_ts)
+    return None if reset is None else (reset - event_ts).total_seconds() / 3600.0
 
 
 def _find_rate_limit_events(profiles):
@@ -118,13 +145,9 @@ def _find_rate_limit_events(profiles):
 
     for profile in profiles:
         # Scan conversation JSONL files for <synthetic> rate_limit messages
-        projects_dir = profile.path / "projects"
-        if not projects_dir.exists():
-            continue
-
-        for jsonl_file in projects_dir.rglob("*.jsonl"):
+        for jsonl_file in find_transcripts(profile):
             try:
-                with open(jsonl_file) as f:
+                with open(jsonl_file, encoding="utf-8", errors="replace") as f:
                     prev_session_id = None
                     for line in f:
                         line = line.strip()
@@ -133,6 +156,8 @@ def _find_rate_limit_events(profiles):
                         try:
                             msg = json.loads(line)
                         except json.JSONDecodeError:
+                            continue
+                        if not isinstance(msg, dict):
                             continue
 
                         sid = msg.get("sessionId", "")
@@ -148,10 +173,8 @@ def _find_rate_limit_events(profiles):
                         # quoted inside it. Keying on error == "rate_limit"
                         # alone drops the entire class.
                         if error in ("rate_limit", "invalid_request"):
-                            ts_str = msg.get("timestamp", "")
-                            try:
-                                ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-                            except (ValueError, AttributeError):
+                            ts = parse_time(msg.get("timestamp"))
+                            if ts is None:
                                 continue
 
                             # Extract reset time from message text
@@ -161,12 +184,12 @@ def _find_rate_limit_events(profiles):
                             if isinstance(content, list):
                                 for c in content:
                                     if isinstance(c, dict) and c.get("type") == "text":
-                                        text = c.get("text", "")
+                                        text = c.get("text") or ""
 
                             # Most invalid_request errors are ordinary bad
                             # requests and are not limit events at all. Keep
                             # only the ones that quote a limit as their cause.
-                            if error == "invalid_request" and "limit" not in text.lower():
+                            if error == "invalid_request" and not _QUOTED_LIMIT_RE.search(text):
                                 continue
 
                             events.append({
@@ -185,7 +208,7 @@ def _find_rate_limit_events(profiles):
         if telemetry_dir.exists():
             for tf in telemetry_dir.glob("1p_failed_events*.json"):
                 try:
-                    with open(tf) as f:
+                    with open(tf, encoding="utf-8") as f:
                         data = json.load(f)
                     if isinstance(data, list):
                         for event in data:
@@ -193,10 +216,8 @@ def _find_rate_limit_events(profiles):
                             if ed.get("event_name") == "tengu_claudeai_limits_status_changed":
                                 meta = ed.get("additional_metadata", {})
                                 status = meta.get("status", "")
-                                ts_str = ed.get("client_timestamp", "")
-                                try:
-                                    ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-                                except (ValueError, AttributeError):
+                                ts = parse_time(ed.get("client_timestamp"))
+                                if ts is None:
                                     continue
                                 events.append({
                                     "timestamp": ts,
@@ -249,7 +270,7 @@ def _find_rate_limit_events(profiles):
                 e["limit_type"] = "unknown"
             else:
                 # A 5-hour window can never reset more than 5h out; allow an
-                # hour of slop for the timezone label we do not resolve.
+                # hour of slop, as the quoted time is rounded.
                 e["limit_type"] = "5-hour" if delta <= 6 else "weekly"
         elif e.get("hours_till_reset") and e["hours_till_reset"] > 24:
             e["limit_type"] = "weekly"
@@ -274,20 +295,19 @@ def _find_rate_limit_events(profiles):
             print(f"    {n:>5}x  {text}")
         print()
 
-    # Deduplicate: keep only the FIRST hit per limit window
-    # (users retry after hitting limit, creating duplicate events)
+    # Deduplicate retries: the same limit, hit again in the same profile within
+    # 5 minutes. Anything else is another event, however close: another account
+    # can hit its limit in the same minute, and so can another kind of limit.
     events.sort(key=lambda e: e["timestamp"])
-    deduped = []
+    kept = []
+    last_kept = {}
     for e in events:
-        if not deduped:
-            deduped.append(e)
-        elif (e["timestamp"] - deduped[-1]["timestamp"]).total_seconds() > 300:
-            # More than 5 minutes apart = probably a new event
-            deduped.append(e)
-        elif e["source"] == "telemetry" and deduped[-1]["source"] != "telemetry":
-            deduped[-1] = e
-
-    return deduped
+        same = (e["source"], e["profile"], e["limit_type"], e.get("status"))
+        last = last_kept.get(same)
+        if last is None or e["timestamp"] - last > timedelta(minutes=5):
+            kept.append(e)
+            last_kept[same] = e["timestamp"]
+    return kept
 
 
 def _calculate_window_costs(limit_events, sorted_turns, config, group_of=None,
@@ -474,6 +494,18 @@ def _correlation_analysis(points):
     print(subsection_header("Correlation Analysis"))
     print("  How strongly does each feature correlate with budget-at-limit?\n")
 
+    rows = [[name, "n/a", "n/a"] if r is None else [name, f"{r:.4f}", f"{r ** 2:.4f}"]
+            for name, r in _correlations(points)]
+    print(table(["Feature", "Pearson r", "r-squared"], rows, "lrr"))
+    print()
+
+
+def _correlations(points):
+    """Pearson's r of each feature with the cost, the strongest first.
+
+    It is None for a feature that is the same at every point, as r is not
+    defined for one.
+    """
     import numpy as np
 
     costs = np.array([p["cost"] for p in points])
@@ -491,15 +523,12 @@ def _correlation_analysis(points):
         ]),
     }
 
-    rows = []
-    for name, values in sorted(features.items(),
-                                key=lambda kv: -abs(np.corrcoef(kv[1], costs)[0, 1])):
-        r = np.corrcoef(values, costs)[0, 1]
-        r_sq = r ** 2
-        rows.append([name, f"{r:.4f}", f"{r_sq:.4f}"])
-
-    print(table(["Feature", "Pearson r", "r-squared"], rows, "lrr"))
-    print()
+    correlations = [
+        (name, float(np.corrcoef(values, costs)[0, 1])
+         if np.ptp(values) > 0 and np.ptp(costs) > 0 else None)
+        for name, values in features.items()
+    ]
+    return sorted(correlations, key=lambda c: 0 if c[1] is None else -abs(c[1]))
 
 
 def _feature_scatter_plots(points, output_dir, label="5-hour"):
@@ -507,8 +536,8 @@ def _feature_scatter_plots(points, output_dir, label="5-hour"):
     print(subsection_header("Feature Scatter Plots"))
 
     try:
-        import matplotlib.pyplot as plt
         import numpy as np
+        plt = pyplot()
 
         costs = [p["cost"] for p in points]
 
@@ -585,21 +614,16 @@ def _limit_window_key(event, group_of=None):
     The account is part of the key because every profile directory sharing an
     account logs the same limit independently.
 
-    A BARE reset time ("resets 4pm") repeats daily, so the date disambiguates
-    it. A DATED reset ("resets Aug 3 at 9pm") is already unique, and including
-    the date would split one week-long limit into one window per day of retries.
+    It is the MOMENT of the reset, not its wording: "resets 3am" is the same
+    reset before and after midnight, and a limit that quotes "Aug 3 at 9pm" for
+    days quotes a bare "9pm" on its last one.
     """
     group = event.get("group") or (group_of or {}).get(event["profile"], event["profile"])
-    text = (event.get("text") or "").lower()
-    m = re.search(r"resets\s+(.+?)\s*(?:\(|$)", text)
-    if not m:
+    reset = _reset_time(event.get("text"), event["timestamp"])
+    if reset is None:
         # No reset quoted: fall back to a coarse bucket so retries still merge.
-        return (group, "nots", int(event["timestamp"].timestamp()) // 3600)
-    reset = m.group(1).strip()
-    dated = re.search(r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)", reset)
-    if dated:
-        return (group, "dated", reset)
-    return (group, event["timestamp"].strftime("%Y-%m-%d"), reset)
+        return (group, "no reset", int(event["timestamp"].timestamp()) // 3600)
+    return (group, "resets", reset)
 
 
 def _dedupe_by_reset_window(points):
@@ -649,8 +673,7 @@ def _budget_timeline(points, sorted_turns, config, output_dir, group_of=None,
 
     # Generate chart
     try:
-        import matplotlib.pyplot as plt
-
+        plt = pyplot()
         fig, ax = plt.subplots(figsize=(14, 6))
 
         # Baseline of non-hit windows, grouped by ACCOUNT and sliced by bisect,
@@ -881,7 +904,9 @@ def _logistic_regression_analysis(limit_events, sorted_turns, config, output_dir
     cost_auc = results["Cost-weighted"]["auc"]
     cost_cc_auc = results["Cost + cache_create"]["auc"]
 
-    print(f"  Best model: {best_name} (AUC={best['auc']:.4f})\n")
+    print(f"  Best model: {best_name} (AUC={best['auc']:.4f})")
+    print("  Each AUC is measured on the windows that the model was fitted on, which")
+    print("  flatters models with more features. Small differences mean little.\n")
 
     cc_delta = cost_cc_auc - cost_auc
     if cc_delta > 0.02:
@@ -890,7 +915,7 @@ def _logistic_regression_analysis(limit_events, sorted_turns, config, output_dir
 
     # Generate chart
     try:
-        import matplotlib.pyplot as plt
+        plt = pyplot()
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6))
 
         top_models = ["All 4 token types", "Cost-weighted", "Cost + cache_create",
