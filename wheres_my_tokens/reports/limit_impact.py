@@ -129,7 +129,7 @@ def _cost_by_action(turns, config):
         ["Action", "Limit Cost", "% of Budget", "Turns", "Avg Cost/Turn"],
         rows, "lrrrr"
     ))
-    print(bar_chart(labels[:8], [float(v) for v in values[:8]]))
+    print(bar_chart(labels[:8], values[:8], format_value=format_cost))
 
 
 def _cost_by_model(turns, config):

@@ -1,8 +1,13 @@
 """Data models for token usage analysis."""
 
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
+
+
+def each_day(first: date, last: date) -> list[date]:
+    """Every day from the first to the last, whether or not it had any usage."""
+    return [first + timedelta(days=n) for n in range((last - first).days + 1)]
 
 
 @dataclass

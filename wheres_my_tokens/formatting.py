@@ -1,6 +1,6 @@
 """Text formatting utilities for terminal reports."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 SPARK_CHARS = "▁▂▃▄▅▆▇█"
 BAR_CHARS = "▏▎▍▌▋▊▉█"
@@ -94,24 +94,21 @@ def table(headers: list[str], rows: list[list[str]],
 
 
 def bar_chart(labels: list[str], values: list[float],
-              width: int = 40, show_values: bool = True) -> str:
-    """Horizontal bar chart using block characters."""
+              width: int = 40,
+              format_value: Callable[[float], str] = format_tokens) -> str:
+    """Horizontal bar chart using block characters, the longest `width` wide."""
     if not values:
         return "(no data)\n"
 
-    max_val = max(values) if values else 1
-    max_label = max(len(l) for l in labels) if labels else 0
+    max_val = max(values)
+    max_label = max(len(l) for l in labels)
     lines = []
 
     for label, val in zip(labels, values):
-        bar_len = int(val / max_val * width) if max_val > 0 else 0
-        full = bar_len // 8
-        remainder = bar_len % 8
-        bar = "█" * full
-        if remainder > 0:
-            bar += BAR_CHARS[remainder - 1]
-        suffix = f" {format_tokens(val)}" if show_values else ""
-        lines.append(f"  {label:>{max_label}}  {bar}{suffix}")
+        eighths = int(val / max_val * width * 8) if max_val > 0 else 0
+        full, part = divmod(eighths, 8)
+        bar = "█" * full + (BAR_CHARS[part - 1] if part else "")
+        lines.append(f"  {label:>{max_label}}  {bar} {format_value(val)}")
 
     return "\n".join(lines) + "\n"
 

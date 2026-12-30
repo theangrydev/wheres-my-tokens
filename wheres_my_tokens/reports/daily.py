@@ -1,12 +1,16 @@
 """Daily usage breakdown report."""
 
 from collections import defaultdict
+from datetime import timedelta
 
 from ..config import turn_cost
 from ..formatting import (
     format_cost, format_number, format_tokens,
     section_header, subsection_header, table, sparkline,
 )
+from ..models import each_day
+
+TREND_DAYS = 90  # As many as fit on one line
 
 
 def run(ctx):
@@ -17,37 +21,31 @@ def run(ctx):
 
     # Aggregate by day
     days = defaultdict(lambda: {
-        "input": 0, "output": 0, "cache_create": 0, "cache_read": 0,
+        "tokens": 0, "output": 0,
         "turns": 0, "sessions": set(), "cost": 0.0, "models": defaultdict(int),
     })
 
     for t in turns:
-        day = t.day.isoformat()
-        d = days[day]
-        d["input"] += t.input_tokens
+        d = days[t.day]
+        d["tokens"] += t.total_tokens
         d["output"] += t.output_tokens
-        d["cache_create"] += t.cache_creation_input_tokens
-        d["cache_read"] += t.cache_read_input_tokens
         d["turns"] += 1
         d["sessions"].add(t.session_id)
         d["models"][t.model] += 1
         d["cost"] += turn_cost(config, t)
 
-    sorted_days = sorted(days.keys())
+    first, last = min(days), max(days)
 
-    # Daily table (last 30 days)
-    recent = sorted_days[-30:]
     print(subsection_header("Last 30 Days"))
     rows = []
-    for day in recent:
+    for day in sorted(day for day in days if day > last - timedelta(days=30)):
         d = days[day]
-        total = d["input"] + d["output"] + d["cache_create"] + d["cache_read"]
-        top_model = max(d["models"], key=d["models"].get) if d["models"] else ""
+        top_model = max(d["models"], key=d["models"].get)
         rows.append([
-            day,
+            day.isoformat(),
             format_number(len(d["sessions"])),
             format_number(d["turns"]),
-            format_tokens(total),
+            format_tokens(d["tokens"]),
             format_tokens(d["output"]),
             format_cost(d["cost"]),
             top_model[:20],
@@ -57,51 +55,34 @@ def run(ctx):
         rows, "lrrrrrr"
     ))
 
-    # Sparkline of daily totals
+    # Sparkline of daily totals, with a gap for each day without usage
     print(subsection_header("Daily Token Trend"))
-    daily_totals = [
-        days[d]["input"] + days[d]["output"] + days[d]["cache_create"] + days[d]["cache_read"]
-        for d in sorted_days
-    ]
-    if daily_totals:
-        line = sparkline(daily_totals)
-        print(f"  {sorted_days[0]} {line} {sorted_days[-1]}")
-        print(f"  Min: {format_tokens(min(daily_totals))}  "
-              f"Max: {format_tokens(max(daily_totals))}  "
-              f"Avg: {format_tokens(sum(daily_totals) / len(daily_totals))}")
+    shown = each_day(max(first, last - timedelta(days=TREND_DAYS - 1)), last)
+    totals = [days[day]["tokens"] if day in days else 0 for day in shown]
+    active = [total for total in totals if total]
+    print(f"  {shown[0]} {sparkline(totals)} {shown[-1]}")
+    print(f"  Busiest day: {format_tokens(max(totals))}  "
+          f"Average: {format_tokens(sum(active) / max(len(active), 1))} "
+          f"on each of {len(active)} days with usage, of {len(shown)}")
     print()
 
-    # Spike days (top 10 by total tokens)
     print(subsection_header("Top 10 Spike Days"))
-    spike_days = sorted(days.items(), key=lambda kv: -(kv[1]["input"] + kv[1]["output"] + kv[1]["cache_create"] + kv[1]["cache_read"]))[:10]
     rows = []
-    for day, d in spike_days:
-        total = d["input"] + d["output"] + d["cache_create"] + d["cache_read"]
+    for day, d in sorted(days.items(), key=lambda kv: -kv[1]["tokens"])[:10]:
         rows.append([
-            day,
-            format_tokens(total),
+            day.isoformat(),
+            format_tokens(d["tokens"]),
             format_number(d["turns"]),
             format_number(len(d["sessions"])),
             format_cost(d["cost"]),
         ])
     print(table(["Date", "Total Tokens", "Turns", "Sessions", "Est. Cost"], rows, "lrrrr"))
 
-    # Day-of-week pattern
     print(subsection_header("Day of Week Pattern"))
-    dow_stats = defaultdict(lambda: {"tokens": 0, "days": 0})
-    for day in sorted_days:
-        from datetime import datetime
-        dt = datetime.strptime(day, "%Y-%m-%d")
-        dow_name = dt.strftime("%A")
-        d = days[day]
-        total = d["input"] + d["output"] + d["cache_create"] + d["cache_read"]
-        dow_stats[dow_name]["tokens"] += total
-        dow_stats[dow_name]["days"] += 1
-
-    dow_order = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
     rows = []
-    for dow in dow_order:
-        s = dow_stats.get(dow, {"tokens": 0, "days": 0})
-        avg = s["tokens"] / s["days"] if s["days"] > 0 else 0
-        rows.append([dow, format_number(s["days"]), format_tokens(s["tokens"]), format_tokens(avg)])
-    print(table(["Day", "Active Days", "Total Tokens", "Avg/Day"], rows, "lrrr"))
+    for weekday, name in enumerate(names):
+        tokens = [d["tokens"] for day, d in days.items() if day.weekday() == weekday]
+        rows.append([name, format_number(len(tokens)), format_tokens(sum(tokens)),
+                     format_tokens(sum(tokens) / max(len(tokens), 1))])
+    print(table(["Day", "Active Days", "Total Tokens", "Avg/Active Day"], rows, "lrrr"))
