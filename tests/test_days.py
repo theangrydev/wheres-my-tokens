@@ -7,7 +7,7 @@ from datetime import date, datetime, timezone
 from samples import line
 from test_cli import CliTest
 from wheres_my_tokens.models import Turn
-from wheres_my_tokens.visualizations import daily_model_tokens, daily_token_types
+from wheres_my_tokens.visualizations import bubble_sizes, daily_model_tokens, daily_token_types
 
 
 def turn(day, model="m", **tokens):
@@ -34,6 +34,13 @@ class ChartDataTest(unittest.TestCase):
     def test_no_other_models_when_all_are_shown(self):
         self.assertEqual(list(daily_model_tokens([turn(1, "big", input_tokens=1)], top=2)[1]),
                          ["big"])
+
+
+class BubbleTest(unittest.TestCase):
+    def test_the_longest_session_does_not_cover_the_chart(self):
+        # Three points a turn made a session of 50,000 turns wider than the chart
+        self.assertEqual(bubble_sizes([50_000, 25_000, 1]), [1200, 600, 10])
+        self.assertEqual(bubble_sizes([2]), [1200])
 
 
 class DailyReportTest(CliTest):

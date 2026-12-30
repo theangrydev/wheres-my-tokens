@@ -38,6 +38,8 @@ others twice.
   share of the budget, and doesn't add them up.
 - Subagents' turns no longer count as later turns of the main conversation, and a fork goes on from where its history
   ends.
+- In the chart of sessions, long sessions covered all the others. The largest bubble now has a fixed size, and the scales
+  are logarithmic.
 - The bars were 5 characters long at most, not 40, and showed dollars as if they were tokens.
 - The charts and the daily trend left out days without usage. The model chart left out all but five models.
 - `summary` said that longer sessions use exponentially more tokens. Twice as long is up to four times as many.

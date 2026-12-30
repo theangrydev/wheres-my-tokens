@@ -53,6 +53,12 @@ def daily_model_tokens(turns: list[Turn],
     return days, {name: [by_day[name][day] for day in days] for name in names}
 
 
+def bubble_sizes(turn_counts: list[int], largest: int = 1200, smallest: int = 10) -> list[float]:
+    """Areas in proportion to the turns, however many the longest session has."""
+    most = max(turn_counts)
+    return [max(largest * count / most, smallest) for count in turn_counts]
+
+
 def pyplot():
     """matplotlib, set to write files without needing a screen."""
     import matplotlib
@@ -119,12 +125,15 @@ def _gen_session_bubble(ctx, output_dir):
     plt = pyplot()
     durations = [s.duration_seconds / 60 for s in sessions]
     costs = [s.estimated_cost_usd for s in sessions]
-    sizes = [max(s.turn_count * 3, 10) for s in sessions]
+    sizes = bubble_sizes([s.turn_count for s in sessions])
 
+    # Log scales, as a few sessions are thousands of times larger than most
     fig, ax = plt.subplots(figsize=(12, 7))
     scatter = ax.scatter(durations, costs, s=sizes, alpha=0.5,
-                          c=[s.total_tokens for s in sessions],
+                          c=[s.total_tokens for s in sessions], norm="log",
                           cmap="YlOrRd", edgecolors="gray", linewidth=0.5)
+    ax.set_xscale("log")
+    ax.set_yscale("log")
 
     ax.set_xlabel("Duration (minutes)", fontsize=12)
     ax.set_ylabel("Estimated Cost (USD)", fontsize=12)
