@@ -10,11 +10,25 @@ from pathlib import Path
 from unittest import mock
 
 from samples import line, profile, write
+from wheres_my_tokens import visualizations
 from wheres_my_tokens.cli import main
+from wheres_my_tokens.reports import analyze, daily, limit_impact, summary
+
+
+def sum_of_whole_numbers(items):
+    """Since Python 3.12, sum() adds decimals more exactly, so a cost could be a cent apart."""
+    total = sum(items)
+    if isinstance(total, float):
+        raise AssertionError("Add decimals with math.fsum, which is the same on every Python")
+    return total
 
 
 class CliTest(unittest.TestCase):
     def setUp(self):
+        for module in (analyze, daily, limit_impact, summary, visualizations):
+            checked = mock.patch.object(module, "sum", sum_of_whole_numbers, create=True)
+            checked.start()
+            self.addCleanup(checked.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)

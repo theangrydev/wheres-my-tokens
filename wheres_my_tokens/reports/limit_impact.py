@@ -14,6 +14,7 @@ This report shows:
 import os
 import textwrap
 from collections import defaultdict
+from math import fsum
 
 from ..config import turn_cost
 from ..formatting import (
@@ -67,7 +68,7 @@ def _budget_breakdown(turns, config, top_n):
     """Show where limit budget goes by project."""
     print(subsection_header("Where Your Limit Budget Goes"))
 
-    total_cost = sum(turn_cost(config, t) for t in turns)
+    total_cost = fsum(turn_cost(config, t) for t in turns)
     print(f"  Total estimated limit cost: {format_cost(total_cost)}\n")
 
     # By project
@@ -131,7 +132,7 @@ def _cost_by_action(turns, config):
         c["cost"] += turn_cost(config, t)
         c["turns"] += 1
 
-    total_cost = sum(c["cost"] for c in categories.values())
+    total_cost = fsum(c["cost"] for c in categories.values())
 
     rows = []
     labels = []
@@ -169,7 +170,7 @@ def _cost_by_model(turns, config):
         m["cost"] += turn_cost(config, t)
         m["turns"] += 1
 
-    total_cost = sum(m["cost"] for m in model_stats.values())
+    total_cost = fsum(m["cost"] for m in model_stats.values())
 
     rows = []
     for model in sorted(model_stats, key=lambda m: -model_stats[m]["cost"]):
@@ -207,8 +208,8 @@ def _thinking_vs_response(turns, config):
         print("  No extended thinking detected in your data.\n")
         return
 
-    think_cost = sum(turn_cost(config, t) for t in thinking_turns)
-    non_think_cost = sum(turn_cost(config, t) for t in non_thinking)
+    think_cost = fsum(turn_cost(config, t) for t in thinking_turns)
+    non_think_cost = fsum(turn_cost(config, t) for t in non_thinking)
     total = think_cost + non_think_cost
 
     think_avg = think_cost / len(thinking_turns)
@@ -232,7 +233,7 @@ def _session_cost_ranking(sessions, top_n):
     """Rank sessions by limit cost."""
     print(subsection_header(f"Most Expensive Sessions (Top {top_n})"))
 
-    total_cost = sum(s.estimated_cost_usd for s in sessions)
+    total_cost = fsum(s.estimated_cost_usd for s in sessions)
 
     sorted_sessions = sorted(sessions, key=lambda s: -s.estimated_cost_usd)[:top_n]
     rows = []
@@ -284,11 +285,11 @@ def _cost_per_turn_growth(turns, config):
     rows = []
     bucket_order = ["turns 1-10", "turns 11-25", "turns 26-50", "turns 51-100", "turns 100+"]
     first = buckets.get("turns 1-10")  # A filter can leave them out
-    first_avg = sum(first) / len(first) if first else 0
+    first_avg = fsum(first) / len(first) if first else 0
     for bucket in bucket_order:
         if bucket in buckets:
             vals = buckets[bucket]
-            avg = sum(vals) / len(vals)
+            avg = fsum(vals) / len(vals)
             rows.append([
                 bucket,
                 format_number(len(vals)),
@@ -308,11 +309,11 @@ def _what_to_change(turns, config):
     print(subsection_header("What to Change — Ranked by Limit Impact"))
 
     costs = {id(t): turn_cost(config, t) for t in turns}
-    total_cost = sum(costs.values())
+    total_cost = fsum(costs.values())
     recommendations = []  # (cost, what that cost is, title, detail)
 
     def total(some_turns):
-        return sum(costs[id(t)] for t in some_turns)
+        return fsum(costs[id(t)] for t in some_turns)
 
     def average(some_turns):
         return total(some_turns) / len(some_turns) if some_turns else 0

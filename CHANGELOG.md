@@ -47,6 +47,7 @@ others twice.
 - The charts and the daily trend left out days without usage. The model chart left out all but five models. It
   now names eight and adds up the others.
 - `summary` said that longer sessions use exponentially more tokens. Twice as long is up to four times as many.
+- A cost could be a cent apart on Python 3.10 or 3.11, which add decimals less exactly than later versions.
 
 ### Fixed: crashes and lost files
 
