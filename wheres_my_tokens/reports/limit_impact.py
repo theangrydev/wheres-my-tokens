@@ -1,31 +1,44 @@
 """Limit Impact Analysis — What's eating your 5-hour session limit?
 
-Uses API-cost-weighted token usage as the limit proxy. Logistic regression
-on 700+ windows with 100+ real rate-limit events shows cost-weighted usage
-is the best single predictor of limit hits (AUC~0.82). No single token type
-dominates — it's the weighted combination that matters.
+Adds the four token types up by their API prices, to compare one kind of work
+with another. That is not the limit's own formula: in the README's data, cache
+creation alone predicts limit hits better than cost does, so the project table
+shows it too.
 
 This report shows:
 1. Where your limit budget goes (by project, action, model)
 2. Which patterns burn through limits fastest
-3. Concrete, ranked recommendations in terms of % of limit budget saved
+3. Concrete recommendations, ranked by their share of the budget
 """
 
+import os
+import textwrap
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
-import statistics
 
-from ..config import estimate_cost, get_pricing
+from ..config import turn_cost
 from ..formatting import (
     format_cost, format_number, format_pct, format_tokens,
     section_header, subsection_header, table, bar_chart,
 )
 
+# With the names that older versions of Claude Code used
+SUBAGENT_TOOLS = {"Agent", "Task"}
+EDITING_TOOLS = {"Edit", "MultiEdit", "NotebookEdit"}
+WRITING_TOOLS = EDITING_TOOLS | {"Write"}
 
-def _turn_cost(config, t):
-    """Estimate API-equivalent cost for a single turn."""
-    return estimate_cost(config, t.model, t.input_tokens, t.output_tokens,
-                         t.cache_creation_input_tokens, t.cache_read_input_tokens)
+
+def _main_conversations(turns):
+    """The turns of each conversation, without those of its subagents.
+
+    A subagent has a conversation of its own, which starts small, so its turns
+    say nothing about how the main one grows. A session and its forks are one
+    conversation, as the forks go on from where the history ends.
+    """
+    conversations = defaultdict(list)
+    for t in turns:
+        if not t.is_sidechain:
+            conversations[t.conversation].append(t)
+    return conversations.values()
 
 
 def run(ctx):
@@ -37,33 +50,33 @@ def run(ctx):
     print(section_header("LIMIT IMPACT ANALYSIS"))
     print("  What's eating your 5-hour session limit?\n")
 
-    print("  Your limit budget tracks API-equivalent cost — a weighted")
-    print("  combination of all token types (input, output, cache creation,")
-    print("  cache read). This report shows where that budget goes.\n")
+    print("  Costs are what these tokens would cost on the API. That is not what")
+    print("  you pay, and not the limit's own formula, which is not published. It")
+    print("  puts all the token types on one scale, to show what uses the most.\n")
 
-    _budget_breakdown(turns, sessions, config, top_n)
+    _budget_breakdown(turns, config, top_n)
     _cost_by_action(turns, config)
     _cost_by_model(turns, config)
     _thinking_vs_response(turns, config)
     _session_cost_ranking(sessions, top_n)
-    _cost_per_turn_growth(turns, sessions, config)
-    _what_to_change(turns, sessions, config)
+    _cost_per_turn_growth(turns, config)
+    _what_to_change(turns, config)
 
 
-def _budget_breakdown(turns, sessions, config, top_n):
+def _budget_breakdown(turns, config, top_n):
     """Show where limit budget goes by project."""
     print(subsection_header("Where Your Limit Budget Goes"))
 
-    total_cost = sum(_turn_cost(config, t) for t in turns)
+    total_cost = sum(turn_cost(config, t) for t in turns)
     print(f"  Total estimated limit cost: {format_cost(total_cost)}\n")
 
     # By project
-    proj_stats = defaultdict(lambda: {"cost": 0.0, "turns": 0, "sessions": set()})
+    proj_stats = defaultdict(lambda: {"cost": 0.0, "turns": 0, "cache_written": 0})
     for t in turns:
         p = proj_stats[t.project_path]
-        p["cost"] += _turn_cost(config, t)
+        p["cost"] += turn_cost(config, t)
         p["turns"] += 1
-        p["sessions"].add(t.session_id)
+        p["cache_written"] += t.cache_creation_input_tokens
 
     print(f"  By Project (Top {top_n}):\n")
     sorted_projects = sorted(proj_stats.items(), key=lambda kv: -kv[1]["cost"])
@@ -74,13 +87,16 @@ def _budget_breakdown(turns, sessions, config, top_n):
             _shorten(proj, 40),
             format_cost(d["cost"]),
             format_pct(d["cost"], total_cost),
+            format_tokens(d["cache_written"]),
             format_number(d["turns"]),
             format_cost(avg_per_turn),
         ])
     print(table(
-        ["Project", "Limit Cost", "% of Total", "Turns", "Avg Cost/Turn"],
-        rows, "lrrrr"
+        ["Project", "Limit Cost", "% of Total", "Cache Written", "Turns", "Avg Cost/Turn"],
+        rows, "lrrrrr"
     ))
+    print("  Look at the tokens written to the cache too. In the README's data they")
+    print("  predicted limit hits better than the cost did.\n")
 
 
 def _cost_by_action(turns, config):
@@ -96,9 +112,9 @@ def _cost_by_action(turns, config):
                 cat = "Thinking + text response"
             else:
                 cat = "Text response (no tools)"
-        elif "Agent" in t.tool_uses:
+        elif not SUBAGENT_TOOLS.isdisjoint(t.tool_uses):
             cat = "Spawning subagent"
-        elif "Edit" in t.tool_uses or "Write" in t.tool_uses:
+        elif not WRITING_TOOLS.isdisjoint(t.tool_uses):
             cat = "Writing/editing code"
         elif "Read" in t.tool_uses:
             cat = "Planning after reading files"
@@ -112,7 +128,7 @@ def _cost_by_action(turns, config):
             cat = "Other tool calls"
 
         c = categories[cat]
-        c["cost"] += _turn_cost(config, t)
+        c["cost"] += turn_cost(config, t)
         c["turns"] += 1
 
     total_cost = sum(c["cost"] for c in categories.values())
@@ -137,7 +153,7 @@ def _cost_by_action(turns, config):
         ["Action", "Limit Cost", "% of Budget", "Turns", "Avg Cost/Turn"],
         rows, "lrrrr"
     ))
-    print(bar_chart(labels[:8], [float(v) for v in values[:8]]))
+    print(bar_chart(labels[:8], values[:8], format_value=format_cost))
 
 
 def _cost_by_model(turns, config):
@@ -150,7 +166,7 @@ def _cost_by_model(turns, config):
         if t.model == "<synthetic>":
             continue
         m = model_stats[t.model]
-        m["cost"] += _turn_cost(config, t)
+        m["cost"] += turn_cost(config, t)
         m["turns"] += 1
 
     total_cost = sum(m["cost"] for m in model_stats.values())
@@ -176,7 +192,7 @@ def _cost_by_model(turns, config):
         least = min(avgs, key=avgs.get)
         ratio = avgs[most] / avgs[least] if avgs[least] > 0 else 0
         if ratio > 1.5:
-            print(f"  {most[:20]} costs {ratio:.1f}x more per turn than {least[:20]}.")
+            print(f"  A turn of {most[:20]} costs {ratio:.1f}x as much as one of {least[:20]}.")
             print(f"  Using {least[:20]} for simple tasks would reduce limit usage.\n")
 
 
@@ -191,8 +207,8 @@ def _thinking_vs_response(turns, config):
         print("  No extended thinking detected in your data.\n")
         return
 
-    think_cost = sum(_turn_cost(config, t) for t in thinking_turns)
-    non_think_cost = sum(_turn_cost(config, t) for t in non_thinking)
+    think_cost = sum(turn_cost(config, t) for t in thinking_turns)
+    non_think_cost = sum(turn_cost(config, t) for t in non_thinking)
     total = think_cost + non_think_cost
 
     think_avg = think_cost / len(thinking_turns)
@@ -205,10 +221,10 @@ def _thinking_vs_response(turns, config):
 
     if non_think_avg > 0:
         ratio = think_avg / non_think_avg
-        print(f"\n  Thinking turns cost {ratio:.1f}x more per turn.")
+        print(f"\n  A turn with thinking costs {ratio:.1f}x as much as one without.")
         if ratio > 3:
             print(f"  Extended thinking is a major limit driver — {format_pct(think_cost, total)} of budget.")
-            print(f"  For routine tasks, consider disabling extended thinking.\n")
+            print(f"  For routine tasks, consider disabling extended thinking.")
     print()
 
 
@@ -237,23 +253,19 @@ def _session_cost_ranking(sessions, top_n):
     ))
 
 
-def _cost_per_turn_growth(turns, sessions, config):
+def _cost_per_turn_growth(turns, config):
     """Show how cost per turn changes as sessions get longer."""
     print(subsection_header("Cost Growth Over Session Length"))
     print("  Does limit consumption per turn increase in longer sessions?\n")
 
-    session_turns = defaultdict(list)
-    for t in turns:
-        session_turns[t.session_id].append(t)
-
     # Bucket turns by position in session
     buckets = defaultdict(list)
-    for sid, s_turns in session_turns.items():
-        if len(s_turns) < 20:
+    for conversation in _main_conversations(turns):
+        if max(t.position for t in conversation) < 19:
             continue
-        s_turns.sort(key=lambda t: t.timestamp)
-        for i, t in enumerate(s_turns):
-            cost = _turn_cost(config, t)
+        for t in conversation:
+            i = t.position
+            cost = turn_cost(config, t)
             if i < 10:
                 buckets["turns 1-10"].append(cost)
             elif i < 25:
@@ -266,165 +278,128 @@ def _cost_per_turn_growth(turns, sessions, config):
                 buckets["turns 100+"].append(cost)
 
     if not buckets:
+        print("  No session with 20 turns or more to tell from.\n")
         return
 
     rows = []
     bucket_order = ["turns 1-10", "turns 11-25", "turns 26-50", "turns 51-100", "turns 100+"]
-    first_avg = None
+    first = buckets.get("turns 1-10")  # A filter can leave them out
+    first_avg = sum(first) / len(first) if first else 0
     for bucket in bucket_order:
         if bucket in buckets:
             vals = buckets[bucket]
             avg = sum(vals) / len(vals)
-            if first_avg is None:
-                first_avg = avg
-            multiplier = avg / first_avg if first_avg > 0 else 0
             rows.append([
                 bucket,
                 format_number(len(vals)),
                 format_cost(avg),
-                f"{multiplier:.1f}x",
+                f"{avg / first_avg:.1f}x" if first_avg > 0 else "n/a",
             ])
     print(table(["Turn Position", "Samples", "Avg Cost/Turn", "vs First 10"], rows, "lrrr"))
     print()
 
 
-def _what_to_change(turns, sessions, config):
-    """Concrete, ranked recommendations expressed in limit cost savings."""
+def _what_to_change(turns, config):
+    """Concrete recommendations, ranked by the share of the budget they concern.
+
+    What a change would save can't be known, only what it can't exceed: the
+    difference if every turn had been the cheaper kind.
+    """
     print(subsection_header("What to Change — Ranked by Limit Impact"))
-    print("  Recommendations ranked by estimated limit cost savings.\n")
 
-    total_cost = sum(_turn_cost(config, t) for t in turns)
-    recommendations = []
+    costs = {id(t): turn_cost(config, t) for t in turns}
+    total_cost = sum(costs.values())
+    recommendations = []  # (cost, what that cost is, title, detail)
 
-    # 1. Subagent cost
-    sc_turns = [t for t in turns if t.is_sidechain]
-    if sc_turns:
-        sc_cost = sum(_turn_cost(config, t) for t in sc_turns)
-        pct = sc_cost / total_cost * 100
-        if pct > 10:
+    def total(some_turns):
+        return sum(costs[id(t)] for t in some_turns)
+
+    def average(some_turns):
+        return total(some_turns) / len(some_turns) if some_turns else 0
+
+    def compare(expensive, cheap, times, title, detail):
+        """Recommend the cheap kind of turn if the expensive one costs much more."""
+        high, low = average(expensive), average(cheap)
+        if low > 0 and high > low * times:
             recommendations.append((
-                sc_cost, pct,
-                "Reduce subagent spawning",
-                f"Subagents consumed {format_cost(sc_cost)} ({pct:.0f}% of total budget). "
-                f"Each subagent independently generates responses and builds context. "
-                f"Stay in the main conversation for sequential work."
-            ))
+                (high - low) * len(expensive), "up to {:.0f}% less", title,
+                detail.format(ratio=f"{high / low:.1f}x as much")))
 
-    # 2. Thinking overhead
-    thinking_turns = [t for t in turns if t.has_thinking]
-    non_thinking = [t for t in turns if not t.has_thinking and t.output_tokens > 0]
-    if thinking_turns and non_thinking:
-        think_avg = sum(_turn_cost(config, t) for t in thinking_turns) / len(thinking_turns)
-        non_think_avg = sum(_turn_cost(config, t) for t in non_thinking) / len(non_thinking)
-        if think_avg > non_think_avg * 2:
-            overhead = (think_avg - non_think_avg) * len(thinking_turns)
-            pct = overhead / total_cost * 100
-            recommendations.append((
-                overhead, pct,
-                "Reduce extended thinking on simple tasks",
-                f"Thinking turns cost {think_avg/non_think_avg:.1f}x more per turn. "
-                f"Estimated overhead: {format_cost(overhead)} ({pct:.0f}% of budget). "
-                f"Use simpler prompts or Haiku for routine file operations."
-            ))
+    # 1. Subagents. Without them the main conversation would do the work, so
+    # their whole cost is not what could be saved.
+    subagent_cost = total(t for t in turns if t.is_sidechain)
+    recommendations.append((
+        subagent_cost, "{:.0f}% of the budget goes here", "Reduce subagent spawning",
+        f"Subagents used {format_cost(subagent_cost)}. Each one builds up a context of its own. "
+        f"Stay in the main conversation for sequential work."
+    ))
 
-    # 3. Verbose model
-    model_avgs = {}
+    # 2. Thinking
+    compare([t for t in turns if t.has_thinking],
+            [t for t in turns if not t.has_thinking and t.output_tokens > 0], 2,
+            "Reduce extended thinking on simple tasks",
+            "A turn with thinking costs {ratio} as one without. "
+            "Use simpler prompts or a smaller model for routine file operations.")
+
+    # 3. The model that costs the most per turn
+    by_model = defaultdict(list)
     for t in turns:
-        if t.model == "<synthetic>":
-            continue
-        model_avgs.setdefault(t.model, []).append(_turn_cost(config, t))
-    model_avgs = {m: sum(v)/len(v) for m, v in model_avgs.items() if len(v) > 100}
-
-    if len(model_avgs) >= 2:
-        most_expensive = max(model_avgs, key=model_avgs.get)
-        least_expensive = min(model_avgs, key=model_avgs.get)
-        if model_avgs[most_expensive] > model_avgs[least_expensive] * 1.5:
-            expensive_turns = [t for t in turns if t.model == most_expensive]
-            current_cost = sum(_turn_cost(config, t) for t in expensive_turns)
-            projected = len(expensive_turns) * model_avgs[least_expensive]
-            savings = current_cost - projected
-            pct = savings / total_cost * 100
-            if pct > 5:
-                recommendations.append((
-                    savings, pct,
-                    f"Use {least_expensive[:20]} for routine tasks",
-                    f"{most_expensive[:20]} costs {model_avgs[most_expensive]/model_avgs[least_expensive]:.1f}x more "
-                    f"per turn than {least_expensive[:20]}. "
-                    f"Switching routine tasks would save ~{format_cost(savings)} ({pct:.0f}%)."
-                ))
+        by_model[t.model].append(t)
+    common = [model for model in by_model if len(by_model[model]) > 100]
+    if common:
+        high = max(common, key=lambda m: average(by_model[m]))
+        low = min(common, key=lambda m: average(by_model[m]))
+        compare(by_model[high], by_model[low], 1.5,
+                f"Use {low[:20]} for routine tasks",
+                f"A turn of {high[:20]} costs {{ratio}} as one of {low[:20]}.")
 
     # 4. Long sessions cost more per turn
-    session_turns = defaultdict(list)
-    for t in turns:
-        session_turns[t.session_id].append(t)
+    excess = 0
+    long_sessions = 0
+    for conversation in _main_conversations(turns):
+        early = average([t for t in conversation if t.position < 25])
+        late = [t for t in conversation if t.position >= 50]
+        if early > 0 and average(late) > early * 1.3:
+            excess += total(late) - early * len(late)
+            long_sessions += 1
+    recommendations.append((
+        excess, "up to {:.0f}% less", "Start fresh sessions more often",
+        f"Every turn reads the whole conversation again. In {long_sessions} long "
+        f"session{'' if long_sessions == 1 else 's'}, the turns after the 50th cost "
+        f"{format_cost(excess)} more than at the price of the first 25. "
+        f"Do it between tasks, not in the middle of one: a fresh session writes its "
+        f"context to the cache again."
+    ))
 
-    long_late_cost = 0
-    long_count = 0
-    for sid, s_turns in session_turns.items():
-        if len(s_turns) > 50:
-            s_turns.sort(key=lambda t: t.timestamp)
-            early_costs = [_turn_cost(config, t) for t in s_turns[:25]]
-            early_avg = sum(early_costs) / len(early_costs)
-            late = s_turns[50:]
-            if late:
-                late_avg = sum(_turn_cost(config, t) for t in late) / len(late)
-                if late_avg > early_avg * 1.3:
-                    overhead = sum(_turn_cost(config, t) - early_avg for t in late
-                                   if _turn_cost(config, t) > early_avg)
-                    long_late_cost += overhead
-                    long_count += 1
+    # 5. Whole files written, against edits. Some of them were new files, which
+    # can't be edited, so this too is the most it could be.
+    writes = [t for t in turns if "Write" in t.tool_uses]
+    compare(writes, [t for t in turns if not EDITING_TOOLS.isdisjoint(t.tool_uses)
+                     and "Write" not in t.tool_uses], 1.5,
+            "Prefer Edit over Write for modifications",
+            "A turn that writes a whole file costs {ratio} as one that edits. "
+            "Edit sends only the change; Write sends the full file.")
 
-    if long_late_cost > 0 and long_count > 0:
-        pct = long_late_cost / total_cost * 100
-        recommendations.append((
-            long_late_cost, pct,
-            "Start fresh sessions more often",
-            f"In {long_count} long sessions, turns after #50 had excess cost "
-            f"({format_cost(long_late_cost)}, {pct:.0f}% of budget). "
-            f"Context growth makes later turns more expensive. "
-            f"Fresh sessions keep costs lower."
-        ))
-
-    # 5. Write/Edit tool generates lots of output (full code blocks)
-    write_turns = [t for t in turns if any(tool in t.tool_uses for tool in ["Write", "Edit"])]
-    other_turns = [t for t in turns if t.tool_uses and not any(tool in t.tool_uses for tool in ["Write", "Edit"])]
-    if write_turns and other_turns:
-        write_avg = sum(_turn_cost(config, t) for t in write_turns) / len(write_turns)
-        other_avg = sum(_turn_cost(config, t) for t in other_turns) / len(other_turns)
-        if write_avg > other_avg * 2:
-            total_write_cost = sum(_turn_cost(config, t) for t in write_turns)
-            pct = total_write_cost / total_cost * 100
-            if pct > 15:
-                recommendations.append((
-                    total_write_cost, pct,
-                    "Prefer Edit over Write for modifications",
-                    f"Write/Edit turns cost {write_avg/other_avg:.1f}x more per turn "
-                    f"({format_cost(total_write_cost)} total, {pct:.0f}%). "
-                    f"Edit sends only the diff; Write sends the full file. "
-                    f"For modifications, always prefer targeted Edit over full file Write."
-                ))
-
-    # Sort by impact
+    # Too small to matter, or no cost at all
+    recommendations = [r for r in recommendations if r[0] > total_cost * 0.05]
     recommendations.sort(key=lambda r: -r[0])
 
     if not recommendations:
         print("  No significant optimization opportunities detected.\n")
         return
 
-    for i, (savings, pct, title, detail) in enumerate(recommendations, 1):
-        print(f"  {i}. {title} (saves ~{pct:.0f}% of limit budget)")
-        print(f"     {detail}")
+    for i, (cost, meaning, title, detail) in enumerate(recommendations, 1):
+        print(f"  {i}. {title} ({meaning.format(cost / total_cost * 100)})")
+        print(textwrap.fill(detail, 76, initial_indent="     ", subsequent_indent="     "))
         print()
 
-    total_savings_pct = sum(r[1] for r in recommendations)
-    print(f"  Combined potential: reduce limit cost by ~{total_savings_pct:.0f}%")
-    print(f"  (some recommendations overlap, so actual savings will be less)\n")
+    if len(recommendations) > 1:
+        print("  These overlap, so the percentages can't be added up.\n")
 
 
 def _shorten(path: str, max_len: int) -> str:
-    import os
     home = os.path.expanduser("~")
-    if path.startswith(home):
+    if path == home or path.startswith(home + os.sep):
         path = "~" + path[len(home):]
     if len(path) > max_len:
         return "..." + path[-(max_len - 3):]

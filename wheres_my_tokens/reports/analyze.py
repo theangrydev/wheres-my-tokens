@@ -9,15 +9,20 @@ Data science approach to reverse-engineering Anthropic's limit formula:
 
 import json
 import re
+import sys
 from bisect import bisect_left, bisect_right
-from datetime import datetime, timedelta
+from datetime import timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
-from ..config import estimate_cost
+from ..config import turn_cost
 from ..formatting import (
     format_cost, format_number, format_tokens,
     section_header, subsection_header, table,
 )
+from ..loader import find_transcripts, parse_time
+from ..visualizations import pyplot
 
 
 # The two limits are separate buckets with separate causes, so each gets its
@@ -65,23 +70,48 @@ _RESET_RE = re.compile(
     r"resets\s+"
     r"(?:(?P<mon>jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+"
     r"(?P<day>\d{1,2})\s*(?:,|\s+at)?\s*)?"
-    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>am|pm)",
+    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>am|pm)"
+    r"(?:\s*\((?P<zone>[^)]+)\))?",
+    re.IGNORECASE,
+)
+
+# A usage limit quoted inside another error, such as "Prompt is too long ·
+# automatic compaction failed: You've hit your weekly limit · resets 9pm". A
+# bare "limit" is not enough: requests have limits on tokens and images too.
+_QUOTED_LIMIT_RE = re.compile(
+    r"resets\s+\S|(?:hit|reached) your .*limit|(?:session|weekly|usage|5.hour) limit|"
+    r"out of (?:extra usage|usage credits)|rate limit reached",
     re.IGNORECASE,
 )
 
 
-def _reset_delta_hours(text, event_ts):
-    """Hours from the event to the reset time quoted in its message text.
+# "You've reached your Fable 5 limit."
+_MODEL_LIMIT_RE = re.compile(r"your (?:opus|sonnet|haiku|fable)\b[\w. ]* limit", re.IGNORECASE)
 
-    Returns None if no reset time is present. The timezone label in the text
-    ("(UTC)" / "(Europe/London)") is deliberately NOT resolved: callers use this
-    only to separate a same-day reset from one days away, so an hour of DST slop
-    cannot change the answer, and resolving it would add a tzdata dependency for
-    no gain.
+
+@lru_cache(maxsize=None)
+def _time_zone(name):
+    """The time zone with this name, or UTC if this computer doesn't know it.
+
+    Windows has no list of time zones of its own, so there the tzdata package,
+    which has one, is a dependency.
     """
+    if name.upper() == "UTC":
+        return timezone.utc
+    try:
+        return ZoneInfo(name)
+    except (KeyError, ValueError, OSError):
+        print(f"  WARNING: unknown time zone {name!r} in a limit message, read as UTC.",
+              file=sys.stderr)
+        return timezone.utc
+
+
+def _reset_time(text, event_ts):
+    """The moment of the reset that a message quotes, or None if it has none."""
     m = _RESET_RE.search(text or "")
     if not m:
         return None
+    event_ts = event_ts.astimezone(_time_zone(m.group("zone") or "UTC"))
     hour = int(m.group("hour")) % 12
     if m.group("ampm").lower() == "pm":
         hour += 12
@@ -104,12 +134,20 @@ def _reset_delta_hours(text, event_ts):
         except ValueError:
             return None
     else:
-        # A bare clock time is the next occurrence of that time.
+        # A bare clock time is the next occurrence of that time. A retry can
+        # still fail just after it, and is not about tomorrow's.
         reset = event_ts.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if reset < event_ts:
+        if reset < event_ts - timedelta(minutes=5):
             reset += timedelta(days=1)
 
-    return (reset - event_ts).total_seconds() / 3600.0
+    # Through UTC, so that a clock change in between is counted
+    return reset.astimezone(timezone.utc)
+
+
+def _reset_delta_hours(text, event_ts):
+    """Hours from the event to the reset time quoted in its message text."""
+    reset = _reset_time(text, event_ts)
+    return None if reset is None else (reset - event_ts).total_seconds() / 3600.0
 
 
 def _find_rate_limit_events(profiles):
@@ -118,13 +156,9 @@ def _find_rate_limit_events(profiles):
 
     for profile in profiles:
         # Scan conversation JSONL files for <synthetic> rate_limit messages
-        projects_dir = profile.path / "projects"
-        if not projects_dir.exists():
-            continue
-
-        for jsonl_file in projects_dir.rglob("*.jsonl"):
+        for jsonl_file in find_transcripts(profile):
             try:
-                with open(jsonl_file) as f:
+                with open(jsonl_file, encoding="utf-8", errors="replace") as f:
                     prev_session_id = None
                     for line in f:
                         line = line.strip()
@@ -133,6 +167,8 @@ def _find_rate_limit_events(profiles):
                         try:
                             msg = json.loads(line)
                         except json.JSONDecodeError:
+                            continue
+                        if not isinstance(msg, dict):
                             continue
 
                         sid = msg.get("sessionId", "")
@@ -148,10 +184,8 @@ def _find_rate_limit_events(profiles):
                         # quoted inside it. Keying on error == "rate_limit"
                         # alone drops the entire class.
                         if error in ("rate_limit", "invalid_request"):
-                            ts_str = msg.get("timestamp", "")
-                            try:
-                                ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-                            except (ValueError, AttributeError):
+                            ts = parse_time(msg.get("timestamp"))
+                            if ts is None:
                                 continue
 
                             # Extract reset time from message text
@@ -161,12 +195,16 @@ def _find_rate_limit_events(profiles):
                             if isinstance(content, list):
                                 for c in content:
                                     if isinstance(c, dict) and c.get("type") == "text":
-                                        text = c.get("text", "")
+                                        text = c.get("text") or ""
 
                             # Most invalid_request errors are ordinary bad
                             # requests and are not limit events at all. Keep
                             # only the ones that quote a limit as their cause.
-                            if error == "invalid_request" and "limit" not in text.lower():
+                            if error == "invalid_request" and not _QUOTED_LIMIT_RE.search(text):
+                                continue
+                            # "Server is temporarily limiting requests (not
+                            # your usage limit)": the server was busy.
+                            if "not your usage limit" in text.lower():
                                 continue
 
                             events.append({
@@ -185,7 +223,7 @@ def _find_rate_limit_events(profiles):
         if telemetry_dir.exists():
             for tf in telemetry_dir.glob("1p_failed_events*.json"):
                 try:
-                    with open(tf) as f:
+                    with open(tf, encoding="utf-8") as f:
                         data = json.load(f)
                     if isinstance(data, list):
                         for event in data:
@@ -193,10 +231,8 @@ def _find_rate_limit_events(profiles):
                             if ed.get("event_name") == "tengu_claudeai_limits_status_changed":
                                 meta = ed.get("additional_metadata", {})
                                 status = meta.get("status", "")
-                                ts_str = ed.get("client_timestamp", "")
-                                try:
-                                    ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-                                except (ValueError, AttributeError):
+                                ts = parse_time(ed.get("client_timestamp"))
+                                if ts is None:
                                     continue
                                 events.append({
                                     "timestamp": ts,
@@ -249,8 +285,11 @@ def _find_rate_limit_events(profiles):
                 e["limit_type"] = "unknown"
             else:
                 # A 5-hour window can never reset more than 5h out; allow an
-                # hour of slop for the timezone label we do not resolve.
+                # hour of slop, as the quoted time is rounded.
                 e["limit_type"] = "5-hour" if delta <= 6 else "weekly"
+        elif _MODEL_LIMIT_RE.search(text):
+            # One model's own limit: the others can still be used.
+            e["limit_type"] = "model"
         elif e.get("hours_till_reset") and e["hours_till_reset"] > 24:
             e["limit_type"] = "weekly"
         elif e.get("hours_till_reset") and e["hours_till_reset"] <= 5:
@@ -274,20 +313,69 @@ def _find_rate_limit_events(profiles):
             print(f"    {n:>5}x  {text}")
         print()
 
-    # Deduplicate: keep only the FIRST hit per limit window
-    # (users retry after hitting limit, creating duplicate events)
+    # Deduplicate retries: the same limit, hit again in the same profile within
+    # 5 minutes. Anything else is another event, however close: another account
+    # can hit its limit in the same minute, and so can another kind of limit.
     events.sort(key=lambda e: e["timestamp"])
-    deduped = []
+    kept = []
+    last_kept = {}
     for e in events:
-        if not deduped:
-            deduped.append(e)
-        elif (e["timestamp"] - deduped[-1]["timestamp"]).total_seconds() > 300:
-            # More than 5 minutes apart = probably a new event
-            deduped.append(e)
-        elif e["source"] == "telemetry" and deduped[-1]["source"] != "telemetry":
-            deduped[-1] = e
+        same = (e["source"], e["profile"], e["limit_type"], e.get("status"))
+        last = last_kept.get(same)
+        if last is None or e["timestamp"] - last > timedelta(minutes=5):
+            kept.append(e)
+            last_kept[same] = e["timestamp"]
+    return kept
 
-    return deduped
+
+class _Usage:
+    """The turns of each budget group in order, to take windows of time from.
+
+    Indexed once: a scan of the whole turn list per event is O(events x turns),
+    which is ~4e9 comparisons on a real fleet archive and takes longer than the
+    rest of the report put together.
+    """
+
+    def __init__(self, sorted_turns, group_of=None):
+        group_of = group_of or {}
+        self.groups = {}
+        for t in sorted_turns:
+            self.groups.setdefault(group_of.get(t.profile_name, t.profile_name), []).append(t)
+        self._times = {g: [t.timestamp for t in turns] for g, turns in self.groups.items()}
+
+    def window(self, group, start, end):
+        """The group's turns from start to end, both included."""
+        times = self._times.get(group, [])
+        return self.groups.get(group, [])[bisect_left(times, start):bisect_right(times, end)]
+
+    def controls(self, group, limit_events, duration, stride, hit_times):
+        """The windows of a group in which no limit was hit, as (end, turns).
+
+        Only those that end between the first and the last of hit_times, the
+        hits of the limit in question. Outside them nothing shows that this
+        limit was in force, and heavy use under a limit that has been lifted
+        would teach a fit that heavy use is safe.
+
+        A window that contains a limit event is not one of them: the usage
+        inside it is exactly what tripped the limit, so labelling it "no hit"
+        teaches a fit the opposite of the truth. EVERY kind of limit counts. A
+        window in which extra usage was bought and then exhausted exceeded the
+        ordinary allowance, and simply did not report this limit.
+        """
+        turns = self.groups.get(group)
+        if not turns or not hit_times:
+            return
+        first, last = min(hit_times), max(hit_times)
+        limit_times = sorted(e["timestamp"] for e in limit_events
+                             if e.get("group", e["profile"]) == group)
+        end = turns[0].timestamp + duration
+        while end < turns[-1].timestamp:
+            i = bisect_left(limit_times, end - duration)
+            if first <= end <= last and (i == len(limit_times) or limit_times[i] > end):
+                window = self.window(group, end - duration, end)
+                if window:
+                    yield end, window
+            end += stride
 
 
 def _calculate_window_costs(limit_events, sorted_turns, config, group_of=None,
@@ -295,22 +383,12 @@ def _calculate_window_costs(limit_events, sorted_turns, config, group_of=None,
     """For each rate-limit event, total the cost in the window preceding it."""
     points = []
     group_of = group_of or {}
+    usage = _Usage(sorted_turns, group_of)
 
     # Only use conversation-source rate_limit events (not "allowed" telemetry)
     actual_limits = [e for e in limit_events
                      if e["source"] == "conversation"
                      or e.get("status") in ("rate_limited", "allowed_warning")]
-
-    # Index turns by budget group ONCE, keeping each list in timestamp order.
-    # A per-event scan of the whole turn list is O(events x turns), which is
-    # ~4e9 comparisons on a real fleet archive and takes longer than the rest
-    # of the report put together.
-    by_group = {}
-    for t in sorted_turns:
-        if t.model == "<synthetic>":
-            continue
-        by_group.setdefault(group_of.get(t.profile_name, t.profile_name), []).append(t)
-    group_times = {g: [t.timestamp for t in ts_] for g, ts_ in by_group.items()}
 
     for event in actual_limits:
         ts = event["timestamp"]
@@ -322,23 +400,12 @@ def _calculate_window_costs(limit_events, sorted_turns, config, group_of=None,
         # against the window -- filtering to the one dir that happened to log
         # the error undercounts the usage that actually caused it, by however
         # many dirs share the account.
-        turns_in_group = by_group.get(group)
-        if not turns_in_group:
-            continue
-        times = group_times[group]
-        lo = bisect_left(times, window_start)
-        hi = bisect_right(times, ts)
-        window_turns = turns_in_group[lo:hi]
-
+        window_turns = usage.window(group, window_start, ts)
         if not window_turns:
             continue
 
         # Calculate total cost in window
-        total_cost = sum(
-            estimate_cost(config, t.model, t.input_tokens, t.output_tokens,
-                          t.cache_creation_input_tokens, t.cache_read_input_tokens)
-            for t in window_turns
-        )
+        total_cost = sum(turn_cost(config, t) for t in window_turns)
 
         # Also track token breakdown
         total_input = sum(t.input_tokens for t in window_turns)
@@ -478,6 +545,18 @@ def _correlation_analysis(points):
     print(subsection_header("Correlation Analysis"))
     print("  How strongly does each feature correlate with budget-at-limit?\n")
 
+    rows = [[name, "n/a", "n/a"] if r is None else [name, f"{r:.4f}", f"{r ** 2:.4f}"]
+            for name, r in _correlations(points)]
+    print(table(["Feature", "Pearson r", "r-squared"], rows, "lrr"))
+    print()
+
+
+def _correlations(points):
+    """Pearson's r of each feature with the cost, the strongest first.
+
+    It is None for a feature that is the same at every point, as r is not
+    defined for one.
+    """
     import numpy as np
 
     costs = np.array([p["cost"] for p in points])
@@ -495,15 +574,12 @@ def _correlation_analysis(points):
         ]),
     }
 
-    rows = []
-    for name, values in sorted(features.items(),
-                                key=lambda kv: -abs(np.corrcoef(kv[1], costs)[0, 1])):
-        r = np.corrcoef(values, costs)[0, 1]
-        r_sq = r ** 2
-        rows.append([name, f"{r:.4f}", f"{r_sq:.4f}"])
-
-    print(table(["Feature", "Pearson r", "r-squared"], rows, "lrr"))
-    print()
+    correlations = [
+        (name, float(np.corrcoef(values, costs)[0, 1])
+         if np.ptp(values) > 0 and np.ptp(costs) > 0 else None)
+        for name, values in features.items()
+    ]
+    return sorted(correlations, key=lambda c: 0 if c[1] is None else -abs(c[1]))
 
 
 def _feature_scatter_plots(points, output_dir, label="5-hour"):
@@ -511,8 +587,8 @@ def _feature_scatter_plots(points, output_dir, label="5-hour"):
     print(subsection_header("Feature Scatter Plots"))
 
     try:
-        import matplotlib.pyplot as plt
         import numpy as np
+        plt = pyplot()
 
         costs = [p["cost"] for p in points]
 
@@ -589,21 +665,16 @@ def _limit_window_key(event, group_of=None):
     The account is part of the key because every profile directory sharing an
     account logs the same limit independently.
 
-    A BARE reset time ("resets 4pm") repeats daily, so the date disambiguates
-    it. A DATED reset ("resets Aug 3 at 9pm") is already unique, and including
-    the date would split one week-long limit into one window per day of retries.
+    It is the MOMENT of the reset, not its wording: "resets 3am" is the same
+    reset before and after midnight, and a limit that quotes "Aug 3 at 9pm" for
+    days quotes a bare "9pm" on its last one.
     """
     group = event.get("group") or (group_of or {}).get(event["profile"], event["profile"])
-    text = (event.get("text") or "").lower()
-    m = re.search(r"resets\s+(.+?)\s*(?:\(|$)", text)
-    if not m:
+    reset = _reset_time(event.get("text"), event["timestamp"])
+    if reset is None:
         # No reset quoted: fall back to a coarse bucket so retries still merge.
-        return (group, "nots", int(event["timestamp"].timestamp()) // 3600)
-    reset = m.group(1).strip()
-    dated = re.search(r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)", reset)
-    if dated:
-        return (group, "dated", reset)
-    return (group, event["timestamp"].strftime("%Y-%m-%d"), reset)
+        return (group, "no reset", int(event["timestamp"].timestamp()) // 3600)
+    return (group, "resets", reset)
 
 
 def _dedupe_by_reset_window(points):
@@ -653,52 +724,21 @@ def _budget_timeline(points, sorted_turns, config, output_dir, group_of=None,
 
     # Generate chart
     try:
-        import matplotlib.pyplot as plt
-
+        plt = pyplot()
         fig, ax = plt.subplots(figsize=(14, 6))
 
         # Baseline of non-hit windows, grouped by ACCOUNT and sliced by bisect,
         # matching how the regression builds its controls. Doing it per profile
         # directory here would draw a different baseline from the one the model
         # is fitted on, for the same chart.
-        by_group = {}
-        for t in sorted_turns:
-            if t.model == "<synthetic>":
-                continue
-            by_group.setdefault(group_of.get(t.profile_name, t.profile_name), []).append(t)
-        group_times = {g: [t.timestamp for t in ts_] for g, ts_ in by_group.items()}
-
+        usage = _Usage(sorted_turns, group_of)
         non_hit_times = []
         non_hit_costs = []
-        for g, group_turns in by_group.items():
-            # Screen against EVERY limit event, matching how the regression
-            # builds its controls. Screening only against the plotted type
-            # leaves windows where extra usage was bought and exhausted sitting
-            # in the baseline as ordinary non-hit windows, at costs far above
-            # anything the plotted limit ever allowed.
-            limit_times = sorted(e["timestamp"] for e in (all_limit_events or [])
-                                 if (e.get("group") or e["profile"]) == g)
-            if not limit_times:
-                limit_times = sorted(p["window_end"] for p in points
-                                     if (p["event"].get("group")
-                                         or p["event"]["profile"]) == g)
-            times = group_times[g]
-            current = group_turns[0].timestamp + duration
-            last_ts = group_turns[-1].timestamp
-            while current < last_ts:
-                start = current - duration
-                i = bisect_left(limit_times, start)
-                if not (i < len(limit_times) and limit_times[i] <= current):
-                    wt = group_turns[bisect_left(times, start):bisect_right(times, current)]
-                    if wt:
-                        non_hit_times.append(current)
-                        non_hit_costs.append(sum(
-                            estimate_cost(config, t.model, t.input_tokens, t.output_tokens,
-                                          t.cache_creation_input_tokens,
-                                          t.cache_read_input_tokens)
-                            for t in wt
-                        ))
-                current += stride
+        hit_times = [p["window_end"] for p in points]
+        for g in usage.groups:
+            for end, wt in usage.controls(g, all_limit_events, duration, stride, hit_times):
+                non_hit_times.append(end)
+                non_hit_costs.append(sum(turn_cost(config, t) for t in wt))
 
         # Plot non-hit windows as light background scatter
         if non_hit_times:
@@ -706,15 +746,13 @@ def _budget_timeline(points, sorted_turns, config, output_dir, group_of=None,
                        label=f"Non-hit {label} windows ({len(non_hit_times)})", zorder=1)
 
         # Plot limit-hit points
-        hit_times = [p["window_end"] for p in points]
         hit_costs = [p["cost"] for p in points]
         ax.scatter(hit_times, hit_costs, color="#c0392b", s=60, alpha=0.9,
                    edgecolors="#922b21", linewidth=0.5, label=f"Limit hits ({len(points)})",
                    zorder=3)
 
         # Trim x-axis to data range
-        min_date = min(p["window_end"] for p in points)
-        max_date = max(p["window_end"] for p in points)
+        min_date, max_date = min(hit_times), max(hit_times)
         pad = (max_date - min_date) * 0.03
         ax.set_xlim(min_date - pad, max_date + pad)
 
@@ -767,23 +805,7 @@ def _logistic_regression_analysis(limit_events, sorted_turns, config, output_dir
               + ", ".join(f"{n} {t}" for t, n in excluded.most_common()))
     print()
 
-    # Index turns by group ONCE, and keep a parallel timestamp list so a window
-    # is a bisect rather than a scan. Otherwise every limit event rescans its
-    # whole group, which is where this report spends most of its time.
-    by_group = {}
-    for t in sorted_turns:
-        if t.model == "<synthetic>":
-            continue
-        by_group.setdefault(group_of.get(t.profile_name, t.profile_name), []).append(t)
-    group_times = {g: [t.timestamp for t in ts_] for g, ts_ in by_group.items()}
-
-    def window_slice(g, start, end):
-        turns_in_group = by_group.get(g)
-        if not turns_in_group:
-            return []
-        times = group_times[g]
-        return turns_in_group[bisect_left(times, start):bisect_right(times, end)]
-
+    usage = _Usage(sorted_turns, group_of)
     windows = []
 
     # Collapse retries and per-directory copies into one event per limit window.
@@ -804,41 +826,16 @@ def _logistic_regression_analysis(limit_events, sorted_turns, config, output_dir
     for e in deduped_hits:
         ts = e["timestamp"]
         g = e.get("group", e["profile"])
-        wt = window_slice(g, ts - duration, ts)
+        wt = usage.window(g, ts - duration, ts)
         if wt:
             windows.append(_build_window(wt, config, hit=1))
 
     # Build non-hit windows per group
     groups_seen = set(e.get("group", e["profile"]) for e in deduped_hits)
+    hit_times = [e["timestamp"] for e in deduped_hits]
     for g in groups_seen:
-        group_turns = by_group.get(g, [])
-        if not group_turns:
-            continue
-        # Controls are screened against EVERY limit event, not just the fitted
-        # type. A window in which extra usage was bought and then exhausted is
-        # not a clean negative: it exceeded the ordinary allowance and simply
-        # did not report THIS limit, so counting it as "no hit" teaches the fit
-        # that such weeks are fine. Sorted, so the containment test is a bisect.
-        group_limit_times = sorted(e["timestamp"] for e in conv
-                                   if e.get("group", e["profile"]) == g)
-        first_ts = group_turns[0].timestamp
-        last_ts = group_turns[-1].timestamp
-        current = first_ts + duration
-        while current < last_ts:
-            # A control must not CONTAIN a limit event. A window that does is
-            # not a negative: the usage inside it is exactly what tripped the
-            # limit, so labelling it "no hit" teaches the fit the opposite of
-            # the truth. Scaling with the window matters -- a fixed +/-1h zone
-            # rejects almost nothing from a 7-day window.
-            start = current - duration
-            i = bisect_left(group_limit_times, start)
-            contains_limit = (i < len(group_limit_times)
-                              and group_limit_times[i] <= current)
-            if not contains_limit:
-                wt = window_slice(g, start, current)
-                if wt:
-                    windows.append(_build_window(wt, config, hit=0))
-            current += stride
+        for _, wt in usage.controls(g, conv, duration, stride, hit_times):
+            windows.append(_build_window(wt, config, hit=0))
 
     hit_count = sum(1 for w in windows if w["hit"])
     nohit_count = len(windows) - hit_count
@@ -890,7 +887,9 @@ def _logistic_regression_analysis(limit_events, sorted_turns, config, output_dir
     cost_auc = results["Cost-weighted"]["auc"]
     cost_cc_auc = results["Cost + cache_create"]["auc"]
 
-    print(f"  Best model: {best_name} (AUC={best['auc']:.4f})\n")
+    print(f"  Best model: {best_name} (AUC={best['auc']:.4f})")
+    print("  Each AUC is measured on the windows that the model was fitted on, which")
+    print("  flatters models with more features. Small differences mean little.\n")
 
     cc_delta = cost_cc_auc - cost_auc
     if cc_delta > 0.02:
@@ -899,7 +898,7 @@ def _logistic_regression_analysis(limit_events, sorted_turns, config, output_dir
 
     # Generate chart
     try:
-        import matplotlib.pyplot as plt
+        plt = pyplot()
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6))
 
         top_models = ["All 4 token types", "Cost-weighted", "Cost + cache_create",
@@ -951,11 +950,7 @@ def _build_window(turns, config, hit):
     output_tok = sum(t.output_tokens for t in turns)
     cc_tok = sum(t.cache_creation_input_tokens for t in turns)
     cr_tok = sum(t.cache_read_input_tokens for t in turns)
-    cost = sum(
-        estimate_cost(config, t.model, t.input_tokens, t.output_tokens,
-                      t.cache_creation_input_tokens, t.cache_read_input_tokens)
-        for t in turns
-    )
+    cost = sum(turn_cost(config, t) for t in turns)
     return {
         "hit": hit,
         "input": input_tok,

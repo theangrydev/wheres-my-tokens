@@ -6,6 +6,7 @@ dist/
 build/
 .cache/
 output/
+sample/
 scripts/
 .idea/
 .DS_Store

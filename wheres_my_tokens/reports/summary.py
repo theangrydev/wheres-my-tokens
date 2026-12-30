@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 
-from ..config import estimate_cost
+from ..config import turn_cost
 from ..formatting import (
     format_cost, format_number, format_pct, format_tokens,
     section_header, subsection_header, table,
@@ -23,9 +23,8 @@ def run(ctx):
     total_cache_read = sum(t.cache_read_input_tokens for t in turns)
     total_all = total_input + total_output + total_cache_create + total_cache_read
 
-    dates = [t.timestamp for t in turns]
-    min_date = min(dates).strftime("%Y-%m-%d")
-    max_date = max(dates).strftime("%Y-%m-%d")
+    min_date = min(turns, key=lambda t: t.timestamp).day
+    max_date = max(turns, key=lambda t: t.timestamp).day
 
     # Per-profile breakdown
     profiles_seen = sorted(set(t.profile_name for t in turns))
@@ -57,8 +56,7 @@ def run(ctx):
         m["cache_create"] += t.cache_creation_input_tokens
         m["cache_read"] += t.cache_read_input_tokens
         m["turns"] += 1
-        m["cost"] += estimate_cost(config, t.model, t.input_tokens, t.output_tokens,
-                                   t.cache_creation_input_tokens, t.cache_read_input_tokens)
+        m["cost"] += turn_cost(config, t)
 
     model_rows = []
     for model in sorted(model_stats, key=lambda m: -(model_stats[m]["input"] + model_stats[m]["output"] + model_stats[m]["cache_create"] + model_stats[m]["cache_read"])):
@@ -82,9 +80,7 @@ def run(ctx):
             ps = profile_stats[t.profile_name]
             ps["turns"] += 1
             ps["tokens"] += t.total_tokens
-            cost = estimate_cost(config, t.model, t.input_tokens, t.output_tokens,
-                                 t.cache_creation_input_tokens, t.cache_read_input_tokens)
-            ps["cost"] += cost
+            ps["cost"] += turn_cost(config, t)
         for s in sessions:
             profile_stats[s.profile_name]["sessions"] += 1
 
@@ -105,5 +101,6 @@ def run(ctx):
     cache_pct = total_cache_read / total_all * 100 if total_all > 0 else 0
     print(f"  Cache reads account for {cache_pct:.1f}% of all tokens.")
     print(f"  This means the conversation context (system prompt + history + tool results)")
-    print(f"  is re-read from cache on every turn. Longer sessions = exponentially more tokens.")
+    print(f"  is re-read from cache on every turn, so a session that is twice as long")
+    print(f"  can use up to four times the tokens.")
     print()

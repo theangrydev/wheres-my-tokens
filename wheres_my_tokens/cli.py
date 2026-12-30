@@ -3,18 +3,24 @@
 import argparse
 import sys
 import time
+from datetime import date, datetime
 from pathlib import Path
 
 from . import __version__
 from .cache import load_with_cache
-from .config import discover_profiles, guessed_pricing, load_config
+from .config import ConfigError, discover_profiles, guessed_pricing, load_config, turn_cost
 from .models import Turn, Session
+
+# Every file that the reports write to the output folder, for clean to delete
+CHARTS = ["daily_usage.png", "session_bubble.png", "model_timeline.png"] + [
+    f"{window}/{chart}.png"
+    for window in ("5h", "1w")
+    for chart in ("calibration_scatter", "budget_timeline", "logistic_regression")
+]
 
 
 def build_sessions(turns: list[Turn], config: dict) -> list[Session]:
     """Aggregate turns into sessions."""
-    from .config import estimate_cost
-
     by_session: dict[str, list[Turn]] = {}
     for t in turns:
         by_session.setdefault(t.session_id, []).append(t)
@@ -44,39 +50,54 @@ def build_sessions(turns: list[Turn], config: dict) -> list[Session]:
                 s.tool_call_counts[tool] = s.tool_call_counts.get(tool, 0) + 1
             if t.has_thinking:
                 s.thinking_turn_count += 1
-            s.estimated_cost_usd += estimate_cost(
-                config, t.model,
-                t.input_tokens, t.output_tokens,
-                t.cache_creation_input_tokens, t.cache_read_input_tokens
-            )
+            s.estimated_cost_usd += turn_cost(config, t)
         sessions.append(s)
     return sessions
 
 
 def apply_filters(turns: list[Turn], args) -> list[Turn]:
     """Apply CLI filter arguments to turns."""
-    from datetime import datetime, timezone
-
     filtered = turns
     if hasattr(args, "since") and args.since:
-        since = datetime.strptime(args.since, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-        filtered = [t for t in filtered if t.timestamp >= since]
+        filtered = [t for t in filtered if t.day >= args.since]
     if hasattr(args, "until") and args.until:
-        until = datetime.strptime(args.until, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-        filtered = [t for t in filtered if t.timestamp <= until]
+        filtered = [t for t in filtered if t.day <= args.until]
     if hasattr(args, "project") and args.project:
         pat = args.project.lower()
         filtered = [t for t in filtered if pat in t.project_path.lower()]
     if hasattr(args, "model") and args.model:
         pat = args.model.lower()
         filtered = [t for t in filtered if pat in t.model.lower()]
-    if hasattr(args, "profile_filter") and args.profile_filter:
-        pat = args.profile_filter.lower()
-        filtered = [t for t in filtered if pat in t.profile_name.lower()]
     return filtered
 
 
+def _day(text: str) -> date:
+    try:
+        return datetime.strptime(text, "%Y-%m-%d").date()
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a date like YYYY-MM-DD") from None
+
+
+def _positive(text: str) -> int:
+    if not text.isdecimal() or int(text) == 0:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number above 0")
+    return int(text)
+
+
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        # Windows can have an encoding without the characters of the bars. Print
+        # a question mark for those, and not an error in place of the report.
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+    try:
+        _main(argv)
+    except ConfigError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def _main(argv):
     parser = argparse.ArgumentParser(
         prog="wheres-my-tokens",
         description=(
@@ -93,14 +114,15 @@ def main(argv=None):
     parser.add_argument("--refresh-cache", action="store_true",
                         help="Force re-parse all files")
     parser.add_argument("--config", type=str, default=None,
-                        help="Path to config.yaml")
-    parser.add_argument("--since", type=str, help="Only data from this date (YYYY-MM-DD)")
-    parser.add_argument("--until", type=str, help="Only data up to this date (YYYY-MM-DD)")
+                        help="Your own settings file, for prices, output_dir and top_n")
+    parser.add_argument("--since", type=_day, help="Only data from this day on (YYYY-MM-DD)")
+    parser.add_argument("--until", type=_day,
+                        help="Only data up to and including this day (YYYY-MM-DD)")
     parser.add_argument("--project", type=str, help="Filter by project name")
     parser.add_argument("--model", type=str, help="Filter by model name")
     parser.add_argument("--profile-filter", type=str, dest="profile_filter",
                         help="Filter by profile name")
-    parser.add_argument("-n", type=int, default=None, help="Top-N items in reports")
+    parser.add_argument("-n", type=_positive, default=None, help="Top-N items in reports")
     parser.add_argument("--output-dir", type=str, default=None,
                         help="Output directory for charts")
 
@@ -155,17 +177,30 @@ def main(argv=None):
                    output_dir=args.output_dir)
         return
 
+    if args.command == "analyze" and any([args.project, args.model, args.since, args.until]):
+        print("Error: --project, --model, --since, and --until filters cannot be used with the 'analyze' command.", file=sys.stderr)
+        print("The statistical calibration requires your complete, unfiltered token history to calculate limit budgets accurately.", file=sys.stderr)
+        sys.exit(1)
+
     # Load config
     config_path = Path(args.config) if args.config else None
     config = load_config(config_path)
-    top_n = args.n or config.get("top_n", 20)
-    output_dir = Path(args.output_dir or config.get("output_dir", "./output"))
+    top_n = args.n or config["top_n"]
+    output_dir = Path(args.output_dir or config["output_dir"]).expanduser()
 
     # Discover profiles
     profiles = discover_profiles(args.profiles)
     if not profiles:
         print("No Claude Code profiles found. Check ~/.claude* directories.", file=sys.stderr)
         sys.exit(1)
+    if args.profile_filter:
+        # Before loading: a request that is in two profiles counts for the first
+        # one, which can be the one that the filter leaves out
+        names = [p.name for p in profiles]
+        profiles = [p for p in profiles if args.profile_filter.lower() in p.name.lower()]
+        if not profiles:
+            raise ConfigError(f"No profile has {args.profile_filter!r} in its name: "
+                              f"there are {', '.join(names)}")
 
     print(f"Found {len(profiles)} profile(s): {', '.join(p.label for p in profiles)}",
           file=sys.stderr)
@@ -180,17 +215,6 @@ def main(argv=None):
     elapsed = time.time() - t0
     print(f"  Loaded {len(turns)} turns in {elapsed:.1f}s", file=sys.stderr)
 
-    # Apply filters
-    if args.command == "analyze" and any([
-        getattr(args, "project", None),
-        getattr(args, "model", None),
-        getattr(args, "since", None),
-        getattr(args, "until", None)
-    ]):
-        print("Error: --project, --model, --since, and --until filters cannot be used with the 'analyze' command.", file=sys.stderr)
-        print("The statistical calibration requires your complete, unfiltered token history to calculate limit budgets accurately.", file=sys.stderr)
-        sys.exit(1)
-
     turns = apply_filters(turns, args)
     if not turns:
         print("No data after applying filters.", file=sys.stderr)
@@ -201,7 +225,8 @@ def main(argv=None):
     # A missing price is otherwise invisible, as the reports still print a cost
     for model, entry in guessed_pricing(config, (t.model for t in turns)).items():
         print(f"  Warning: no prices for {model}, so its costs are a guess "
-              f"(using {entry}). Add it to config.yaml.", file=sys.stderr)
+              f"(using {entry}). Add it to your own settings file and pass that "
+              f"with --config.", file=sys.stderr)
 
     # Build sessions
     sessions = build_sessions(turns, config)
@@ -260,21 +285,33 @@ def _run_visualize(ctx: ReportContext):
 
 
 def _run_clean(config_path=None, output_dir=None):
-    """Delete generated output and caches."""
-    import shutil
+    """Delete the charts and the cache, and nothing else.
+
+    The output folder can be any folder the user names, so only the files that
+    this tool writes may go, and a folder only if that leaves it empty.
+    """
     from .cache import get_cache_path
-    from .config import load_config
 
     config = load_config(config_path)
-    out = Path(output_dir or config.get("output_dir", "./output"))
+    out = Path(output_dir or config["output_dir"]).expanduser()
 
     cleaned = []
 
-    # Delete output directory
-    if out.exists():
-        count = sum(1 for _ in out.iterdir())
-        shutil.rmtree(out)
-        cleaned.append(f"output ({count} files): {out}")
+    charts = [out / name for name in CHARTS if (out / name).is_file()]
+    # analyze makes these even when it has too few limits to draw a chart
+    folders = [folder for folder in sorted({(out / name).parent for name in CHARTS} - {out})
+               if folder.is_dir()]
+    for chart in charts:
+        chart.unlink()
+    if charts:
+        cleaned.append(f"{len(charts)} charts: {out}")
+    if charts or folders:
+        for folder in [*folders, out]:
+            try:
+                folder.rmdir()
+                cleaned.append(f"folder: {folder}")
+            except OSError:
+                pass  # Something else is in it, or it is the current folder
 
     # Delete pickle cache
     cache_path = get_cache_path()

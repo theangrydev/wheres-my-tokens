@@ -34,11 +34,14 @@ class ResetDeltaTest(unittest.TestCase):
             4 + 58 / 60, places=3)
 
     def test_bare_clock_time_rolls_to_tomorrow(self):
-        # 3am quoted at 23:30 is 3.5h away, not 20.5h in the past.
+        # 3am quoted at 23:30 is 3.5h away, not 20.5h in the past. In London it
+        # is 00:30 by then, and 3am is 2.5h away.
         self.assertAlmostEqual(
-            _reset_delta_hours("resets 3am (Europe/London)",
-                               at("2026-04-06T23:30:00")),
+            _reset_delta_hours("resets 3am (UTC)", at("2026-04-06T23:30:00")),
             3.5, places=3)
+        self.assertAlmostEqual(
+            _reset_delta_hours("resets 3am (Europe/London)", at("2026-04-06T23:30:00")),
+            2.5, places=3)
 
     def test_dated_reset_can_still_be_five_hourly(self):
         # The date appears whenever the reset crosses midnight, so its presence
@@ -52,7 +55,7 @@ class ResetDeltaTest(unittest.TestCase):
         self.assertAlmostEqual(
             _reset_delta_hours("resets Aug 3 at 9pm (Europe/London)",
                                at("2026-07-29T14:00:00")),
-            127.0, places=3)
+            126.0, places=3)  # 9pm in a London summer is 8pm UTC
 
     def test_year_boundary_does_not_read_as_eleven_months(self):
         self.assertAlmostEqual(
@@ -107,9 +110,9 @@ class WindowKeyTest(unittest.TestCase):
         b = self.ev("resets 4pm", "2026-08-15T11:02:00", group="acct-b")
         self.assertNotEqual(_limit_window_key(a), _limit_window_key(b))
 
-    def test_timezone_label_is_not_part_of_the_key(self):
-        # Same limit, one message rendered in each timezone label.
-        a = self.ev("resets 9pm (UTC)", "2026-08-15T11:02:00")
+    def test_one_reset_quoted_in_two_time_zones_collapses(self):
+        # The same moment, on two computers with different clocks.
+        a = self.ev("resets 8pm (UTC)", "2026-08-15T11:02:00")
         b = self.ev("resets 9pm (Europe/London)", "2026-08-15T11:20:00")
         self.assertEqual(_limit_window_key(a), _limit_window_key(b))
 
@@ -207,7 +210,27 @@ class ClassifyTest(unittest.TestCase):
                           error="invalid_request"),
             "weekly")
 
+    def test_the_limit_of_one_model(self):
+        self.assertEqual(
+            self.classify("You've reached your Fable 5 limit. Run /usage-credits to continue "
+                          "or switch models with /model."),
+            "model")
+        self.assertEqual(self.classify("You've hit your Opus limit · resets 9pm (UTC)"), "model")
+        self.assertEqual(
+            self.classify("Prompt is too long · automatic compaction failed: "
+                          "You've reached your Sonnet limit", error="invalid_request"),
+            "model")
+
     def test_ordinary_invalid_request_is_not_a_limit_event(self):
+        self.assertEqual(self.events("malformed tool input", "invalid_request"), [])
+
+    def test_a_busy_server_is_not_a_limit_event(self):
+        text = ("API Error: Server is temporarily limiting requests (not your usage limit) "
+                "· Rate limited")
+        for error in ("rate_limit", "invalid_request"):
+            self.assertEqual(self.events(text, error), [])
+
+    def events(self, text, error):
         import json
         import tempfile
         from pathlib import Path
@@ -217,11 +240,11 @@ class ClassifyTest(unittest.TestCase):
             proj.mkdir(parents=True)
             rec = {
                 "timestamp": "2026-08-15T14:00:00Z",
-                "error": "invalid_request",
-                "message": {"content": [{"type": "text", "text": "malformed tool input"}]},
+                "error": error,
+                "message": {"content": [{"type": "text", "text": text}]},
             }
             (proj / "a.jsonl").write_text(json.dumps(rec) + "\n")
-            self.assertEqual(_find_rate_limit_events([FakeProfile(Path(d))]), [])
+            return _find_rate_limit_events([FakeProfile(Path(d))])
 
 
 if __name__ == "__main__":

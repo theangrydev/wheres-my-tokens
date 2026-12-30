@@ -1,8 +1,13 @@
 """Data models for token usage analysis."""
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
+
+
+def each_day(first: date, last: date) -> list[date]:
+    """Every day from the first to the last, whether or not it had any usage."""
+    return [first + timedelta(days=n) for n in range((last - first).days + 1)]
 
 
 @dataclass
@@ -54,6 +59,17 @@ class Turn:
     is_sidechain: bool = False
     version: str = ""
     cwd: str = ""
+
+    # Its place in the conversation: the request that this started with, and how
+    # many came before. A fork copies the history, so both are the same in it,
+    # and its new turns are not taken for the start of a conversation.
+    conversation: str = ""
+    position: int = 0
+
+    @property
+    def day(self) -> date:
+        """The day it happened, in the computer's own time zone."""
+        return self.timestamp.astimezone().date()
 
     @property
     def total_tokens(self) -> int:
