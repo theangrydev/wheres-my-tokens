@@ -8,7 +8,7 @@ from pathlib import Path
 
 import yaml
 
-from .models import Profile
+from .models import Profile, Turn
 
 DEFAULT_CONFIG_PATH = Path(__file__).parent / "config.yaml"
 
@@ -69,6 +69,9 @@ def _check_pricing(path: Path, pricing) -> None:
 def _check_prices(where: str, entry, names: Iterable[str]) -> None:
     if not isinstance(entry, dict):
         raise ConfigError(f"{where}: needs {', '.join(names)}")
+    both = ("cache_creation_5m", "cache_creation_1h")
+    if any(name in entry for name in both) and "cache_creation" not in entry:
+        names = [name for name in names if name != "cache_creation"] + list(both)
     for name in names:
         if not isinstance(entry.get(name), (int, float)):
             raise ConfigError(f"{where}: {name} is missing or is not a number")
@@ -122,26 +125,30 @@ def guessed_pricing(config: dict, models: Iterable[str]) -> dict[str, str]:
     return guessed
 
 
-def estimate_cost(config: dict, model: str,
-                  input_tokens: int, output_tokens: int,
-                  cache_creation_tokens: int, cache_read_tokens: int) -> float:
-    """Estimate the API-equivalent cost in USD of ONE request.
+def turn_cost(config: dict, turn: Turn) -> float:
+    """Estimate the API-equivalent cost in USD of one request.
 
-    Do not pass totals summed over requests: some models charge more for a long
-    prompt, and many short prompts added up look like a long one.
+    There is no version for totals: some models charge more for a long prompt,
+    and many short prompts added up look like a long one.
     """
-    p = get_pricing(config, model)
+    p = get_pricing(config, turn.model)
     long_prompt = p.get("long_prompt")
-    if long_prompt:
-        prompt_tokens = input_tokens + cache_creation_tokens + cache_read_tokens
-        if prompt_tokens > long_prompt["over_tokens"]:
-            p = long_prompt
+    if long_prompt and turn.context_tokens > long_prompt["over_tokens"]:
+        p = long_prompt
+    either = p.get("cache_creation")
+    five_minutes = p.get("cache_creation_5m", either)
+    one_hour = p.get("cache_creation_1h", either)
+    # Cache writes that the transcript doesn't split by how long they are kept
+    unsplit = max(0, turn.cache_creation_input_tokens
+                  - turn.ephemeral_5m_tokens - turn.ephemeral_1h_tokens)
     return (
-        input_tokens * p["input"] / 1_000_000 +
-        output_tokens * p["output"] / 1_000_000 +
-        cache_creation_tokens * p["cache_creation"] / 1_000_000 +
-        cache_read_tokens * p["cache_read"] / 1_000_000
-    )
+        turn.input_tokens * p["input"] +
+        turn.output_tokens * p["output"] +
+        turn.ephemeral_5m_tokens * five_minutes +
+        turn.ephemeral_1h_tokens * one_hour +
+        unsplit * (five_minutes if either is None else either) +
+        turn.cache_read_input_tokens * p["cache_read"]
+    ) / 1_000_000
 
 
 def discover_profiles(explicit_paths: list[str] | None = None) -> list[Profile]:

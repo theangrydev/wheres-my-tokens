@@ -61,6 +61,8 @@ class SettingsFileTest(unittest.TestCase):
             ("pricing:\n  my-model: 3\n", "my-model"),
             ("pricing:\n  my-model: {input: 1, output: 2, cache_read: 4}\n",
              "my-model.*cache_creation"),
+            ("pricing:\n  my-model: {input: 1, output: 2, cache_read: 4, cache_creation_5m: 3}\n",
+             "my-model.*cache_creation_1h"),
             ("pricing:\n  my-model: {input: cheap, output: 2, cache_creation: 3, cache_read: 4}\n",
              "my-model.*input"),
             ("pricing:\n  m: {input: 1, output: 2, cache_creation: 3, cache_read: 4, "

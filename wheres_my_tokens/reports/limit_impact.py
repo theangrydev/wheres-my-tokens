@@ -12,20 +12,12 @@ This report shows:
 """
 
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
-import statistics
 
-from ..config import estimate_cost, get_pricing
+from ..config import turn_cost
 from ..formatting import (
     format_cost, format_number, format_pct, format_tokens,
     section_header, subsection_header, table, bar_chart,
 )
-
-
-def _turn_cost(config, t):
-    """Estimate API-equivalent cost for a single turn."""
-    return estimate_cost(config, t.model, t.input_tokens, t.output_tokens,
-                         t.cache_creation_input_tokens, t.cache_read_input_tokens)
 
 
 def run(ctx):
@@ -54,14 +46,14 @@ def _budget_breakdown(turns, sessions, config, top_n):
     """Show where limit budget goes by project."""
     print(subsection_header("Where Your Limit Budget Goes"))
 
-    total_cost = sum(_turn_cost(config, t) for t in turns)
+    total_cost = sum(turn_cost(config, t) for t in turns)
     print(f"  Total estimated limit cost: {format_cost(total_cost)}\n")
 
     # By project
     proj_stats = defaultdict(lambda: {"cost": 0.0, "turns": 0, "sessions": set()})
     for t in turns:
         p = proj_stats[t.project_path]
-        p["cost"] += _turn_cost(config, t)
+        p["cost"] += turn_cost(config, t)
         p["turns"] += 1
         p["sessions"].add(t.session_id)
 
@@ -112,7 +104,7 @@ def _cost_by_action(turns, config):
             cat = "Other tool calls"
 
         c = categories[cat]
-        c["cost"] += _turn_cost(config, t)
+        c["cost"] += turn_cost(config, t)
         c["turns"] += 1
 
     total_cost = sum(c["cost"] for c in categories.values())
@@ -150,7 +142,7 @@ def _cost_by_model(turns, config):
         if t.model == "<synthetic>":
             continue
         m = model_stats[t.model]
-        m["cost"] += _turn_cost(config, t)
+        m["cost"] += turn_cost(config, t)
         m["turns"] += 1
 
     total_cost = sum(m["cost"] for m in model_stats.values())
@@ -191,8 +183,8 @@ def _thinking_vs_response(turns, config):
         print("  No extended thinking detected in your data.\n")
         return
 
-    think_cost = sum(_turn_cost(config, t) for t in thinking_turns)
-    non_think_cost = sum(_turn_cost(config, t) for t in non_thinking)
+    think_cost = sum(turn_cost(config, t) for t in thinking_turns)
+    non_think_cost = sum(turn_cost(config, t) for t in non_thinking)
     total = think_cost + non_think_cost
 
     think_avg = think_cost / len(thinking_turns)
@@ -253,7 +245,7 @@ def _cost_per_turn_growth(turns, sessions, config):
             continue
         s_turns.sort(key=lambda t: t.timestamp)
         for i, t in enumerate(s_turns):
-            cost = _turn_cost(config, t)
+            cost = turn_cost(config, t)
             if i < 10:
                 buckets["turns 1-10"].append(cost)
             elif i < 25:
@@ -293,13 +285,13 @@ def _what_to_change(turns, sessions, config):
     print(subsection_header("What to Change — Ranked by Limit Impact"))
     print("  Recommendations ranked by estimated limit cost savings.\n")
 
-    total_cost = sum(_turn_cost(config, t) for t in turns)
+    total_cost = sum(turn_cost(config, t) for t in turns)
     recommendations = []
 
     # 1. Subagent cost
     sc_turns = [t for t in turns if t.is_sidechain]
     if sc_turns:
-        sc_cost = sum(_turn_cost(config, t) for t in sc_turns)
+        sc_cost = sum(turn_cost(config, t) for t in sc_turns)
         pct = sc_cost / total_cost * 100
         if pct > 10:
             recommendations.append((
@@ -314,8 +306,8 @@ def _what_to_change(turns, sessions, config):
     thinking_turns = [t for t in turns if t.has_thinking]
     non_thinking = [t for t in turns if not t.has_thinking and t.output_tokens > 0]
     if thinking_turns and non_thinking:
-        think_avg = sum(_turn_cost(config, t) for t in thinking_turns) / len(thinking_turns)
-        non_think_avg = sum(_turn_cost(config, t) for t in non_thinking) / len(non_thinking)
+        think_avg = sum(turn_cost(config, t) for t in thinking_turns) / len(thinking_turns)
+        non_think_avg = sum(turn_cost(config, t) for t in non_thinking) / len(non_thinking)
         if think_avg > non_think_avg * 2:
             overhead = (think_avg - non_think_avg) * len(thinking_turns)
             pct = overhead / total_cost * 100
@@ -332,7 +324,7 @@ def _what_to_change(turns, sessions, config):
     for t in turns:
         if t.model == "<synthetic>":
             continue
-        model_avgs.setdefault(t.model, []).append(_turn_cost(config, t))
+        model_avgs.setdefault(t.model, []).append(turn_cost(config, t))
     model_avgs = {m: sum(v)/len(v) for m, v in model_avgs.items() if len(v) > 100}
 
     if len(model_avgs) >= 2:
@@ -340,7 +332,7 @@ def _what_to_change(turns, sessions, config):
         least_expensive = min(model_avgs, key=model_avgs.get)
         if model_avgs[most_expensive] > model_avgs[least_expensive] * 1.5:
             expensive_turns = [t for t in turns if t.model == most_expensive]
-            current_cost = sum(_turn_cost(config, t) for t in expensive_turns)
+            current_cost = sum(turn_cost(config, t) for t in expensive_turns)
             projected = len(expensive_turns) * model_avgs[least_expensive]
             savings = current_cost - projected
             pct = savings / total_cost * 100
@@ -363,14 +355,14 @@ def _what_to_change(turns, sessions, config):
     for sid, s_turns in session_turns.items():
         if len(s_turns) > 50:
             s_turns.sort(key=lambda t: t.timestamp)
-            early_costs = [_turn_cost(config, t) for t in s_turns[:25]]
+            early_costs = [turn_cost(config, t) for t in s_turns[:25]]
             early_avg = sum(early_costs) / len(early_costs)
             late = s_turns[50:]
             if late:
-                late_avg = sum(_turn_cost(config, t) for t in late) / len(late)
+                late_avg = sum(turn_cost(config, t) for t in late) / len(late)
                 if late_avg > early_avg * 1.3:
-                    overhead = sum(_turn_cost(config, t) - early_avg for t in late
-                                   if _turn_cost(config, t) > early_avg)
+                    overhead = sum(turn_cost(config, t) - early_avg for t in late
+                                   if turn_cost(config, t) > early_avg)
                     long_late_cost += overhead
                     long_count += 1
 
@@ -389,10 +381,10 @@ def _what_to_change(turns, sessions, config):
     write_turns = [t for t in turns if any(tool in t.tool_uses for tool in ["Write", "Edit"])]
     other_turns = [t for t in turns if t.tool_uses and not any(tool in t.tool_uses for tool in ["Write", "Edit"])]
     if write_turns and other_turns:
-        write_avg = sum(_turn_cost(config, t) for t in write_turns) / len(write_turns)
-        other_avg = sum(_turn_cost(config, t) for t in other_turns) / len(other_turns)
+        write_avg = sum(turn_cost(config, t) for t in write_turns) / len(write_turns)
+        other_avg = sum(turn_cost(config, t) for t in other_turns) / len(other_turns)
         if write_avg > other_avg * 2:
-            total_write_cost = sum(_turn_cost(config, t) for t in write_turns)
+            total_write_cost = sum(turn_cost(config, t) for t in write_turns)
             pct = total_write_cost / total_cost * 100
             if pct > 15:
                 recommendations.append((

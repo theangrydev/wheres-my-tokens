@@ -4,8 +4,7 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-from .config import estimate_cost, get_pricing
-from .formatting import format_tokens, format_pct, format_cost
+from .formatting import format_tokens
 
 
 def generate_all(ctx):

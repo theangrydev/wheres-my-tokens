@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 
-from ..config import estimate_cost
+from ..config import turn_cost
 from ..formatting import (
     format_cost, format_number, format_pct, format_tokens,
     section_header, subsection_header, table,
@@ -56,8 +56,7 @@ def run(ctx):
         m["cache_create"] += t.cache_creation_input_tokens
         m["cache_read"] += t.cache_read_input_tokens
         m["turns"] += 1
-        m["cost"] += estimate_cost(config, t.model, t.input_tokens, t.output_tokens,
-                                   t.cache_creation_input_tokens, t.cache_read_input_tokens)
+        m["cost"] += turn_cost(config, t)
 
     model_rows = []
     for model in sorted(model_stats, key=lambda m: -(model_stats[m]["input"] + model_stats[m]["output"] + model_stats[m]["cache_create"] + model_stats[m]["cache_read"])):
@@ -81,9 +80,7 @@ def run(ctx):
             ps = profile_stats[t.profile_name]
             ps["turns"] += 1
             ps["tokens"] += t.total_tokens
-            cost = estimate_cost(config, t.model, t.input_tokens, t.output_tokens,
-                                 t.cache_creation_input_tokens, t.cache_read_input_tokens)
-            ps["cost"] += cost
+            ps["cost"] += turn_cost(config, t)
         for s in sessions:
             profile_stats[s.profile_name]["sessions"] += 1
 

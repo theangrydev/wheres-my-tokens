@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 
-from ..config import estimate_cost
+from ..config import turn_cost
 from ..formatting import (
     format_cost, format_number, format_tokens,
     section_header, subsection_header, table, sparkline,
@@ -31,8 +31,7 @@ def run(ctx):
         d["turns"] += 1
         d["sessions"].add(t.session_id)
         d["models"][t.model] += 1
-        d["cost"] += estimate_cost(config, t.model, t.input_tokens, t.output_tokens,
-                                    t.cache_creation_input_tokens, t.cache_read_input_tokens)
+        d["cost"] += turn_cost(config, t)
 
     sorted_days = sorted(days.keys())
 

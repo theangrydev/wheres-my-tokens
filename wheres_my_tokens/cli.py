@@ -8,7 +8,7 @@ from pathlib import Path
 
 from . import __version__
 from .cache import load_with_cache
-from .config import ConfigError, discover_profiles, guessed_pricing, load_config
+from .config import ConfigError, discover_profiles, guessed_pricing, load_config, turn_cost
 from .models import Turn, Session
 
 # Every file that the reports write to the output folder, for clean to delete
@@ -21,8 +21,6 @@ CHARTS = ["daily_usage.png", "session_bubble.png", "model_timeline.png"] + [
 
 def build_sessions(turns: list[Turn], config: dict) -> list[Session]:
     """Aggregate turns into sessions."""
-    from .config import estimate_cost
-
     by_session: dict[str, list[Turn]] = {}
     for t in turns:
         by_session.setdefault(t.session_id, []).append(t)
@@ -52,11 +50,7 @@ def build_sessions(turns: list[Turn], config: dict) -> list[Session]:
                 s.tool_call_counts[tool] = s.tool_call_counts.get(tool, 0) + 1
             if t.has_thinking:
                 s.thinking_turn_count += 1
-            s.estimated_cost_usd += estimate_cost(
-                config, t.model,
-                t.input_tokens, t.output_tokens,
-                t.cache_creation_input_tokens, t.cache_read_input_tokens
-            )
+            s.estimated_cost_usd += turn_cost(config, t)
         sessions.append(s)
     return sessions
 
