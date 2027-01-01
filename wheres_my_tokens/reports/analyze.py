@@ -13,6 +13,7 @@ import sys
 from bisect import bisect_left, bisect_right
 from datetime import timedelta, timezone
 from functools import lru_cache
+from math import fsum
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -405,7 +406,7 @@ def _calculate_window_costs(limit_events, sorted_turns, config, group_of=None,
             continue
 
         # Calculate total cost in window
-        total_cost = sum(turn_cost(config, t) for t in window_turns)
+        total_cost = fsum(turn_cost(config, t) for t in window_turns)
 
         # Also track token breakdown
         total_input = sum(t.input_tokens for t in window_turns)
@@ -738,7 +739,7 @@ def _budget_timeline(points, sorted_turns, config, output_dir, group_of=None,
         for g in usage.groups:
             for end, wt in usage.controls(g, all_limit_events, duration, stride, hit_times):
                 non_hit_times.append(end)
-                non_hit_costs.append(sum(turn_cost(config, t) for t in wt))
+                non_hit_costs.append(fsum(turn_cost(config, t) for t in wt))
 
         # Plot non-hit windows as light background scatter
         if non_hit_times:
@@ -950,7 +951,7 @@ def _build_window(turns, config, hit):
     output_tok = sum(t.output_tokens for t in turns)
     cc_tok = sum(t.cache_creation_input_tokens for t in turns)
     cr_tok = sum(t.cache_read_input_tokens for t in turns)
-    cost = sum(turn_cost(config, t) for t in turns)
+    cost = fsum(turn_cost(config, t) for t in turns)
     return {
         "hit": hit,
         "input": input_tok,
